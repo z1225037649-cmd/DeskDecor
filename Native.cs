@@ -104,6 +104,10 @@ namespace DeskDecor
         public static extern bool IsWindow(IntPtr hwnd);
         [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr hwnd);
+        // Lets the already running instance bring its settings window forward.
+        public const int ASFW_ANY = -1;
+        [DllImport("user32.dll")]
+        public static extern bool AllowSetForegroundWindow(int processId);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern uint RegisterWindowMessage(string message);
         [DllImport("user32.dll", SetLastError = true)]

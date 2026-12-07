@@ -23,14 +23,16 @@ namespace DeskDecor
             Bounds = screenBounds;
             BackColor = Color.FromArgb(38, 46, 56);
             Padding = new Padding(1);
+            // The bounds are already DPI-scaled; size the text to match the desktop label.
+            float fontPixels = Math.Max(12F, (float)Math.Round(screenBounds.Height * 12F / 26F));
             _input = new TitleTextBox
             {
                 Text = title, MaxLength = 40, BorderStyle = BorderStyle.None,
-                Font = new Font("Microsoft YaHei UI", 12F, FontStyle.Regular, GraphicsUnit.Pixel),
+                Font = new Font("Microsoft YaHei UI", fontPixels, FontStyle.Regular, GraphicsUnit.Pixel),
                 BackColor = BackColor, ForeColor = Color.White,
-                Location = new Point(4, Math.Max(2, (ClientSize.Height - 18) / 2)),
                 Width = Math.Max(1, ClientSize.Width - 8), TabIndex = 0
             };
+            _input.Location = new Point(4, Math.Max(2, (ClientSize.Height - _input.PreferredHeight) / 2));
             Controls.Add(_input);
             _input.KeyDown += delegate(object sender, KeyEventArgs e)
             {

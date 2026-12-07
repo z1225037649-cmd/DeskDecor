@@ -11,10 +11,17 @@ namespace DeskDecor
 
         public static bool Restore(GroupLayout group, IList<DesktopItem> items, IList<Rectangle> workingAreas)
         {
+            return Restore(group, items, workingAreas, 24, LabelModes.SingleLine);
+        }
+
+        public static bool Restore(GroupLayout group, IList<DesktopItem> items, IList<Rectangle> workingAreas,
+            int iconSize, int labelMode)
+        {
             if (group == null) throw new ArgumentNullException("group");
             if (workingAreas == null) throw new ArgumentNullException("workingAreas");
             if (workingAreas.Count == 0) return false;
 
+            TileMetrics metrics = TileMetrics.For(group.Dpi, iconSize, labelMode);
             int savedWidth = Math.Max(MinimumWidth, group.Width);
             int savedHeight = Math.Max(MinimumHeight, group.Height);
             int headerHeight = MonitorDpi.Scale(34, group.Dpi);
@@ -30,7 +37,7 @@ namespace DeskDecor
                 if (items != null)
                     foreach (DesktopItem item in items)
                         if (item != null) count++;
-                FitExpandedContent(group.Dpi, count, target, ref width, ref height);
+                FitExpandedContent(metrics, count, target, ref width, ref height);
             }
             int x = Clamp(group.X, target.Left, target.Right - width);
             int y = Clamp(group.Y, target.Top, target.Bottom - Math.Min(headerHeight, height));
@@ -56,12 +63,12 @@ namespace DeskDecor
             return true;
         }
 
-        private static void FitExpandedContent(int dpi, int count, Rectangle area, ref int width, ref int height)
+        private static void FitExpandedContent(TileMetrics metrics, int count, Rectangle area, ref int width, ref int height)
         {
-            int padding = MonitorDpi.Scale(18, dpi);
-            int header = MonitorDpi.Scale(34, dpi);
-            int tileWidth = MonitorDpi.Scale(76, dpi), tileHeight = MonitorDpi.Scale(66, dpi);
-            int columnPitch = MonitorDpi.Scale(82, dpi), rowPitch = MonitorDpi.Scale(76, dpi);
+            int padding = metrics.GroupPadding;
+            int header = metrics.HeaderHeight;
+            int tileWidth = metrics.TileWidth, tileHeight = metrics.TileHeight;
+            int columnPitch = metrics.ColumnPitch, rowPitch = metrics.RowPitch;
             int availableRows = Math.Max(1, 1 + (area.Height - header - padding * 2 - tileHeight) / rowPitch);
             int availableColumns = Math.Max(1, (area.Width - padding * 2 + columnPitch - tileWidth) / columnPitch);
             int currentColumns = Math.Max(1, (width - padding * 2 + columnPitch - tileWidth) / columnPitch);

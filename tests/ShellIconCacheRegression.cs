@@ -22,9 +22,9 @@ internal static class ShellIconCacheRegression
         return Path.Combine(folder, name);
     }
 
-    private static Bitmap Solid(Color color)
+    private static Bitmap Solid(Color color, int size)
     {
-        var image = new Bitmap(4, 4, PixelFormat.Format32bppArgb);
+        var image = new Bitmap(size, size, PixelFormat.Format32bppArgb);
         using (Graphics graphics = Graphics.FromImage(image)) graphics.Clear(color);
         return image;
     }
@@ -41,21 +41,37 @@ internal static class ShellIconCacheRegression
 
     private sealed class Loader
     {
-        private readonly Dictionary<string, int> _calls =
-            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Dictionary<int, int>> _calls =
+            new Dictionary<string, Dictionary<int, int>>(StringComparer.OrdinalIgnoreCase);
 
-        public Bitmap Load(string path)
+        public Bitmap Load(string path, int size, bool hideShortcutArrows)
         {
+            Dictionary<int, int> sizes;
+            if (!_calls.TryGetValue(path, out sizes))
+            {
+                sizes = new Dictionary<int, int>();
+                _calls.Add(path, sizes);
+            }
             int calls;
-            _calls.TryGetValue(path, out calls);
-            _calls[path] = calls + 1;
-            return Solid(FixtureColor(path));
+            sizes.TryGetValue(size, out calls);
+            sizes[size] = calls + 1;
+            return Solid(FixtureColor(path), size);
+        }
+
+        public int Calls(string path, int size)
+        {
+            Dictionary<int, int> sizes;
+            int calls;
+            return _calls.TryGetValue(path, out sizes) && sizes.TryGetValue(size, out calls) ? calls : 0;
         }
 
         public int Calls(string path)
         {
-            int calls;
-            return _calls.TryGetValue(path, out calls) ? calls : 0;
+            Dictionary<int, int> sizes;
+            if (!_calls.TryGetValue(path, out sizes)) return 0;
+            int total = 0;
+            foreach (int calls in sizes.Values) total += calls;
+            return total;
         }
     }
 
@@ -109,15 +125,15 @@ internal static class ShellIconCacheRegression
         var loader = new Loader();
         using (var cache = new ShellIconCache(loader.Load))
         {
-            Bitmap raw = cache.Get(path);
             Bitmap small = cache.GetScaled(path, 4);
             Bitmap large = cache.GetScaled(path, 8);
-            Expect(ReferenceEquals(raw, cache.Get(path.ToUpperInvariant())), "Raw icon cache keys must ignore path case");
-            Expect(ReferenceEquals(small, cache.GetScaled(path.ToUpperInvariant(), 4)), "Scaled icon cache keys must ignore path case");
+            Expect(ReferenceEquals(small, cache.GetScaled(path.ToUpperInvariant(), 4)), "Icon cache keys must ignore path case");
             Expect(ReferenceEquals(large, cache.GetScaled(path, 8)), "Repeated paints must reuse the same size variant");
-            Expect(loader.Calls(path) == 1, "Requesting multiple sizes must load the native source only once");
+            Expect(small.Size == new Size(4, 4) && large.Size == new Size(8, 8), "The loader must receive each exact requested size");
+            Expect(!ReferenceEquals(small, large) && loader.Calls(path, 4) == 1 && loader.Calls(path, 8) == 1,
+                "Each path and size pair must load exactly once");
             Expect(!cache.RefreshChanged() && !cache.RefreshChanged(), "Stable files must not trigger redraw invalidation");
-            Expect(loader.Calls(path) == 1, "Polling stable metadata must not re-extract the icon");
+            Expect(loader.Calls(path) == 2, "Polling stable metadata must not re-extract either size");
         }
     }
 
@@ -131,21 +147,20 @@ internal static class ShellIconCacheRegression
         var loader = new Loader();
         using (var cache = new ShellIconCache(loader.Load))
         {
-            Bitmap raw = cache.Get(path);
             Bitmap small = cache.GetScaled(path, 4);
             Bitmap large = cache.GetScaled(path, 8);
             Bitmap unrelated = cache.GetScaled(other, 4);
             File.WriteAllText(path, "b");
             File.SetLastWriteTimeUtc(path, oldTime.AddSeconds(10));
             Expect(cache.RefreshChanged(), "A same-length shortcut edit must invalidate its cached icon by timestamp");
-            ExpectDisposed(raw, "The invalidated raw image must be released");
             ExpectDisposed(small, "The invalidated small variant must be released");
             ExpectDisposed(large, "Every invalidated size variant must be released");
             Expect(ReferenceEquals(unrelated, cache.GetScaled(other, 4)), "Invalidating one exact path must preserve an unrelated path with the same prefix");
             Bitmap replacement = cache.GetScaled(path, 4);
             ExpectColor(replacement, Color.Blue, "The next paint must use the changed shortcut's new source pixels");
             Expect(!ReferenceEquals(small, replacement) && !ReferenceEquals(large, cache.GetScaled(path, 8)), "Changed shortcuts must not reuse any stale scaled variant");
-            Expect(loader.Calls(path) == 2 && loader.Calls(other) == 1, "Only the changed native icon must reload, once for all sizes");
+            Expect(loader.Calls(path, 4) == 2 && loader.Calls(path, 8) == 2 && loader.Calls(other) == 1,
+                "Only the changed path must reload, once for each requested size");
             Expect(!cache.RefreshChanged(), "A newly loaded, unchanged shortcut must settle without repeated invalidations");
         }
     }
@@ -217,11 +232,9 @@ internal static class ShellIconCacheRegression
         string path = FixturePath("disposed.lnk");
         File.WriteAllText(path, "a");
         var cache = new ShellIconCache(new Loader().Load);
-        Bitmap raw = cache.Get(path);
         Bitmap small = cache.GetScaled(path, 4);
         Bitmap large = cache.GetScaled(path, 8);
         cache.Dispose();
-        ExpectDisposed(raw, "Disposing the cache must release its native source image");
         ExpectDisposed(small, "Disposing the cache must release its small image");
         ExpectDisposed(large, "Disposing the cache must release its large image");
     }
@@ -235,12 +248,10 @@ internal static class ShellIconCacheRegression
         var loader = new Loader();
         using (var cache = new ShellIconCache(loader.Load))
         {
-            Bitmap removedRaw = cache.Get(removedPath);
             Bitmap removedSmall = cache.GetScaled(removedPath, 4);
             Bitmap removedLarge = cache.GetScaled(removedPath, 8);
             Bitmap kept = cache.GetScaled(keptPath, 4);
             cache.RetainPaths(new[] { keptPath.ToUpperInvariant(), keptPath });
-            ExpectDisposed(removedRaw, "Removing an entry must release its source icon");
             ExpectDisposed(removedSmall, "Removing an entry must release its small icon");
             ExpectDisposed(removedLarge, "Removing an entry must release its large icon");
             File.WriteAllText(removedPath, "changed after removal");
@@ -248,11 +259,79 @@ internal static class ShellIconCacheRegression
             Expect(object.ReferenceEquals(kept, cache.GetScaled(keptPath, 4)) && loader.Calls(keptPath) == 1,
                 "Retained shared/case-insensitive paths must keep their cached images");
             ExpectColor(cache.GetScaled(removedPath, 4), Color.Blue, "Adding a removed path again must load fresh content");
-            Expect(loader.Calls(removedPath) == 2, "Re-added entries must be loaded exactly once");
+            Expect(loader.Calls(removedPath, 4) == 2 && loader.Calls(removedPath, 8) == 1,
+                "Re-adding an entry must reload only the requested size");
             cache.RetainPaths(new string[0]);
             ExpectDisposed(kept, "Clearing all entries must release all cached images");
             Expect(!cache.RefreshChanged(), "An empty cache must perform no stale-path refresh");
         }
+    }
+
+    private static void ShortcutArrowPreference()
+    {
+        string path = FixturePath("arrows.lnk");
+        string other = Path.Combine(Path.GetDirectoryName(path), "other.lnk");
+        File.WriteAllText(path, "a");
+        File.WriteAllText(other, "g");
+        int loads = 0;
+        using (var cache = new ShellIconCache(delegate(string ignored, int size, bool hideArrows)
+        {
+            loads++;
+            return Solid(hideArrows ? Color.Green : Color.Blue, size);
+        }))
+        {
+            Expect(!cache.HideShortcutArrows, "Shortcut arrows must be shown by default");
+            Bitmap small = cache.GetScaled(path, 4);
+            Bitmap large = cache.GetScaled(path, 8);
+            Bitmap unrelated = cache.GetScaled(other, 4);
+            ExpectColor(small, Color.Blue, "The loader must receive the default arrow preference");
+            cache.HideShortcutArrows = false;
+            Expect(ReferenceEquals(small, cache.GetScaled(path, 4)) && loads == 3,
+                "Assigning the current preference must preserve cached images");
+
+            cache.HideShortcutArrows = true;
+            Expect(loads == 3, "Changing the arrow preference must defer extraction until the next request");
+            ExpectDisposed(small, "Changing the arrow preference must release the small variant");
+            ExpectDisposed(large, "Changing the arrow preference must release every size variant");
+            ExpectDisposed(unrelated, "Changing the arrow preference must invalidate every cached path");
+            Bitmap hiddenSmall = cache.GetScaled(path, 4);
+            Bitmap hiddenLarge = cache.GetScaled(path, 8);
+            Bitmap hiddenOther = cache.GetScaled(other, 4);
+            ExpectColor(hiddenSmall, Color.Green, "Reloads must receive the hidden-arrow preference");
+            ExpectColor(hiddenLarge, Color.Green, "Every size must receive the hidden-arrow preference");
+            ExpectColor(hiddenOther, Color.Green, "Every path must receive the hidden-arrow preference");
+            cache.HideShortcutArrows = true;
+            Expect(ReferenceEquals(hiddenSmall, cache.GetScaled(path.ToUpperInvariant(), 4)) && loads == 6,
+                "Reassigning the hidden-arrow preference must preserve the new cache");
+
+            cache.HideShortcutArrows = false;
+            ExpectDisposed(hiddenSmall, "Showing arrows again must release the hidden-arrow variant");
+            ExpectDisposed(hiddenLarge, "Showing arrows again must release all hidden-arrow sizes");
+            ExpectDisposed(hiddenOther, "Showing arrows again must release all hidden-arrow paths");
+            ExpectColor(cache.GetScaled(path, 4), Color.Blue, "The next request must receive the restored arrow preference");
+            Expect(loads == 7 && !cache.RefreshChanged(), "Restoring arrows must reload only requested images and settle");
+        }
+    }
+
+    private static void ResizedSourceOwnership()
+    {
+        string path = FixturePath("resized.lnk");
+        File.WriteAllText(path, "a");
+        Bitmap source = null;
+        Bitmap fitted;
+        using (var cache = new ShellIconCache(delegate(string ignored)
+        {
+            source = Solid(Color.Red, 6);
+            return source;
+        }))
+        {
+            fitted = cache.GetScaled(path, 4);
+            Expect(fitted.Size == new Size(4, 4), "A size-independent source must be fitted to the requested dimensions");
+            ExpectColor(fitted, Color.Red, "Fitting must retain the source colours");
+            ExpectDisposed(source, "Fitting a source must release the original bitmap after copying it");
+            Expect(ReferenceEquals(fitted, cache.GetScaled(path, 4)), "The fitted image must be reused on repeated paints");
+        }
+        ExpectDisposed(fitted, "Disposing the cache must release its fitted bitmap");
     }
 
     [STAThread]
@@ -264,13 +343,15 @@ internal static class ShellIconCacheRegression
         try
         {
             Run("native icon colours and transparency remain unoutlined at the requested size", NativePixels);
-            Run("case-insensitive raw and per-size caches avoid repeated icon extraction", CacheReuse);
+            Run("case-insensitive per-size caches extract each requested size once", CacheReuse);
             Run("shortcut timestamp changes release all old sizes and retain unrelated icon caches", TimestampInvalidation);
             Run("same-timestamp file length changes reload the native icon", LengthInvalidation);
             Run("missing, created and removed shortcuts never retain stale placeholder or source images", MissingPaths);
             Run("same-timestamp file and directory transitions refresh the displayed icon", FileDirectoryTransitions);
-            Run("disposing the icon cache releases native and scaled bitmap resources", Disposal);
+            Run("disposing the icon cache releases every per-size bitmap", Disposal);
             Run("removed entries release all icon sizes and stop participating in refresh", RemovedEntries);
+            Run("shortcut-arrow preference changes release all cached sizes and reload lazily", ShortcutArrowPreference);
+            Run("fitting size-independent sources transfers and releases bitmap ownership", ResizedSourceOwnership);
             Console.WriteLine("RESULT: " + _passed + "/" + (_passed + _failed) + " icon-cache checks passed; fake image loader and temporary files only");
             return _failed == 0 ? 0 : 1;
         }

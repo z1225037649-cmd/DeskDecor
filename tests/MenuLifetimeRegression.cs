@@ -11,7 +11,10 @@ internal static class MenuLifetimeRegression
     public static void CaptureMenu(ContextMenuStrip menu)
     {
         _captured = menu;
-        Expect(!menu.Visible && !menu.IsHandleCreated, "The regression must not show a context menu");
+        // Styling a submenu can create its parent's hidden handle during layout.
+        // Visibility, rather than handle creation, is the presentation boundary.
+        Expect(!menu.Visible && (!menu.IsHandleCreated || !Native.IsWindowVisible(menu.Handle)),
+            "The regression must not show a context menu");
     }
 
     private static void Expect(bool condition, string message)

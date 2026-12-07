@@ -20,15 +20,15 @@ internal static class EntryGroupRegression
     public static void CaptureMenu(ContextMenuStrip menu)
     {
         Expect(_menu == null, "Previous context menu was not disposed");
-        Expect(!menu.Visible && !menu.IsHandleCreated, "Context menu must never be displayed");
+        Expect(!menu.Visible && (!menu.IsHandleCreated || !Native.IsWindowVisible(menu.Handle)),
+            "Context menu must never be displayed");
         _menu = menu;
     }
 
     public static DialogResult AnswerRename(Form dialog)
     {
         Expect(!dialog.Visible && !dialog.IsHandleCreated, "Rename dialog must never be displayed");
-        TextBox input = null;
-        foreach (Control child in dialog.Controls) if (child is TextBox) input = (TextBox)child;
+        TextBox input = FindControl<TextBox>(dialog, null);
         Expect(input != null && input.Text == _expectedInput, "Rename dialog must initialize from the displayed name");
         Expect(((Button)dialog.AcceptButton).DialogResult == DialogResult.OK &&
             ((Button)dialog.CancelButton).DialogResult == DialogResult.Cancel,
@@ -36,6 +36,18 @@ internal static class EntryGroupRegression
         input.Text = _input;
         _dialogs++;
         return _answer;
+    }
+
+    private static T FindControl<T>(Control parent, string text) where T : Control
+    {
+        foreach (Control child in parent.Controls)
+        {
+            T match = child as T;
+            if (match != null && (text == null || match.Text == text)) return match;
+            T nested = FindControl<T>(child, text);
+            if (nested != null) return nested;
+        }
+        return null;
     }
 
     private static void Expect(bool condition, string message)
@@ -165,9 +177,9 @@ internal static class EntryGroupRegression
 
         public void DeleteButton()
         {
-            foreach (Control control in Form.Controls)
-                if (control is Button && control.Text == "删除分组") { Invoke(control, "OnClick", EventArgs.Empty); return; }
-            throw new Exception("Delete group button not found");
+            Button button = FindControl<Button>(Form, "删除分组");
+            Expect(button != null, "Delete group button not found");
+            Invoke(button, "OnClick", EventArgs.Empty);
         }
 
         public void ExpectRows(params DesktopItem[] items)

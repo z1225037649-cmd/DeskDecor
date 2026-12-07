@@ -6,7 +6,7 @@
 
 1. 在 [Releases](https://github.com/z1225037649-cmd/DeskDecor/releases) 下载 `DeskDecor-portable-x64.zip`。
 2. 完整解压到普通用户可写入的文件夹（例如桌面上新建的 `DeskDecor` 文件夹），再双击 `DeskDecor.exe`。无需安装或管理员权限。
-3. 通过系统托盘菜单管理项目、显示或隐藏分组，以及启用可选功能。
+3. 通过系统托盘菜单打开 DeskDecor 管理窗口、显示或隐藏桌面分组，以及启用可选功能。
 
 每个新目录首次启动时，只导入当前用户桌面和公共桌面第一层的文件、快捷方式和文件夹；文件夹仅作为入口，不扫描内部内容。后续启动读取当前 EXE 旁的配置。发布包不包含开发者的个人快捷方式、配置或日志。
 
@@ -14,13 +14,13 @@
 
 ## 功能
 
-- 透明分组框、16–32 逻辑像素可调图标（随 DPI 缩放），文字和图标带细黑色轮廓及阴影。
-- 整组拖动、自由缩放；拖动项目后松开鼠标才提交新顺序。
-- 支持多个独立分组，可在桌面悬停切换或从管理窗口切换、创建和删除；删除分组时入口会移到另一个分组。
-- 从资源管理器拖入文件、文件夹或快捷方式添加入口；右键移除入口保留原文件。
-- 收起和展开分组内容，双击标题原地改名。
+- 透明分组框，可选深色分组底板（0–80%），在浅色壁纸上也看得清。图标大小 16–48 逻辑像素，随显示器 DPI 缩放，并按显示尺寸直接向系统读取图标。名称可显示一行、两行或隐藏，文字带细黑色轮廓及阴影。可选隐藏快捷方式箭头。
+- 整组拖动、自由缩放；拖动入口后松开鼠标才提交新顺序。可锁定分组位置，防止误拖；可选单击打开入口。
+- 支持多个独立分组。鼠标悬停只高亮分组，点击分组或在管理窗口中选择才会切换当前分组。右键分组可重命名、新建、自动排列、锁定或删除分组；删除分组时入口会移到另一个分组。
+- 从资源管理器把文件、文件夹或快捷方式拖到某个分组，或拖到管理窗口的列表中即可添加；已在其他分组中的入口会移到这个分组。右键入口可打开、打开所在文件夹、原地重命名、移动到其他分组或移除入口（保留原文件）。
+- 收起和展开分组内容，双击标题原地改名。空分组会提示“把文件拖到这里”。
 - 按分组所在显示器的 DPI 缩放布局；更改缩放或断开显示器后，将分组和入口恢复到可见屏幕。
-- 管理窗口支持搜索、重命名入口、移动入口到其他分组，并调整图标尺寸和显示透明度。
+- 管理窗口随系统缩放自动布局，支持按名称或路径搜索（可搜索全部分组）、重命名、移动和移除入口，并调整图标大小、名称显示、不透明度和分组底板。
 - 1.2.1 减少拖动、折叠和设置操作的重复绘制；屏幕外的入口进入可见区域时才加载图标，移除入口后释放图标缓存。后台复用仍有效的桌面窗口，并保留 Explorer 重启后的恢复检查。
 - 配置通过校验后的原子替换保存，保留上一份有效备份；损坏时尝试恢复，并在无法保存或恢复时提示。
 - 桌面图层显示，普通应用窗口可以覆盖组件；已针对 Wallpaper Engine 的桌面布局适配。
@@ -67,21 +67,23 @@ Run `build.ps1` in PowerShell. The build uses the Windows .NET Framework C# comp
 
 ## Use
 
-- Double-click `DeskDecor.exe` to show the desktop items.
-- Right-click the tray icon to add a shortcut/file or folder, manage items, toggle the overlay, or exit.
-- Double-click an item to open its target. Items are arranged together inside one transparent group frame.
-- Drag any empty area inside the frame to move the whole group. Double-click an item to open it.
+- Double-click `DeskDecor.exe` to show the desktop items. Running it again while it is already running opens the DeskDecor window.
+- Right-click the tray icon to open DeskDecor, add a file or folder, show or hide the desktop groups, lock group positions, toggle system options, or exit. Double-click the tray icon to open DeskDecor.
+- Double-click an item to open its target, or enable "单击打开入口" to open with one click. Items are arranged inside independent transparent group frames.
+- Drag any empty area inside the frame to move the whole group, unless "锁定分组位置" is on. A locked layout still opens, renames and moves entries through menus, but ignores group moves, resizing and drag sorting.
 - Drag the lower-right grip to resize the group; changing its width reflows items inside the frame.
 - Drag an item past the Windows drag threshold to start sorting. A translucent copy follows the pointer and a line marks the insertion point. Other items stay still until you release the left button; then the item is inserted once and intervening items shift. Drop in trailing empty space to append. Drop outside the frame, press Escape, or right-click to cancel. Losing mouse capture also cancels without saving.
-- Items have no card or panel background. Icon size is adjustable from 16 to 32 logical pixels and scales with monitor DPI, with a subtle black contour following the alpha silhouette and a soft shadow. White labels and header text use a fine black outline and shadow for readability on both light and dark wallpaper. Outlined icon bitmaps are cached and drag previews fade together with their outline.
-- The frame has subtle rounded edges, with a brighter border and a small corner indicator only while hovered. Labels use Microsoft YaHei UI with single-line ellipsis; hovering an item shows its full name and path. Windows shell icons are cached so real folder artwork is shown without repeated disk reads during dragging.
-- Layout uses consistent padding and centered columns, retaining the saved item order and frame position. Desktop metadata (`desktop.ini`, `Thumbs.db`) is omitted from the overlay without deleting the source files or existing saved entries.
-- Use "自动排列" in the management window to lay out all items in a compact grid within the group.
-- Use the tray menu or the management window button to show or hide the overlay manually.
+- Items have no card background. Groups are transparent by default; "分组底板" adds a dark rounded fill (0–80%) behind each group for light or busy wallpaper. Icon size is adjustable from 16 to 48 logical pixels and scales with monitor DPI; icons are requested from the shell at the displayed pixel size instead of resampling the system large icon. "名称显示" shows one line, two lines or no labels; the grid spacing follows the icon size and label mode. "隐藏快捷方式箭头" draws a shortcut's target icon without the arrow overlay. White labels and header text use a fine black outline and shadow for readability on both light and dark wallpaper.
+- The frame has subtle rounded edges. Hovering a group highlights only that group: its border brightens and it shows the entry count, the collapse button and, when unlocked, the resize corner. Hovering never changes the current group; clicking a group, dropping onto it or choosing it in the management window does. Labels use Microsoft YaHei UI with ellipsis; hovering an item shows its full name and path.
+- Layout uses consistent padding and centered columns, retaining each group's saved item order and frame position. Desktop metadata (`desktop.ini`, `Thumbs.db`) is omitted from the overlay and the management list without deleting the source files or existing saved entries. An empty group shows "把文件拖到这里".
+- Right-click an entry to open it, open its folder (a shortcut selects its target), rename it in place, move it to another group or remove it. Right-click a group to rename it, create a group, auto-arrange it, lock positions or delete it.
+- The management window lays itself out for the current DPI. Search matches names and full paths in the current group or, with "全部分组", in every group. Files dropped on the list are added to the current group. The list has shell icons, a context menu, F2 to rename, Delete to remove and Enter to open.
+- Use the "显示桌面分组" option in the management window or tray menu to show or hide the overlay manually.
+- Layout scales to the group monitor's DPI and restores off-screen groups after a display change. Settings use verified atomic saves with recovery from the last valid backup.
 - Click the frame's upper-right "收起" button to hide its contents, leaving a small draggable header. Click "展开" to restore the contents. Expanded size, position, order, and collapsed state are saved. The hidden area passes mouse input through to the desktop.
-- Double-click the upper-left group title, right-click it and select "修改分组名称", or use "修改分组名称" in settings. Edit directly over the title without a dialog; Enter or clicking elsewhere saves, and Escape cancels. An empty name restores "快捷入口". Chinese IME candidate input is respected. Choosing rename from settings closes settings and starts editing at the desktop title. Custom names are saved beside the EXE and persist when collapsed or restarted.
-- Drag one or more files, shortcuts, or folders from Explorer into the frame to add entries. The border highlights and the header says "松开添加" while a drop is accepted. Dropping on a collapsed header adds entries and expands it. Existing entries are skipped; original files are never moved or copied.
-- Right-click an icon and choose "移除图标（保留原文件）" to remove only its saved entry. An empty group stays empty across restarts.
+- Double-click the upper-left group title, right-click the group and select "重命名分组", or use "重命名" in the management window. Edit directly over the title without a dialog; Enter or clicking elsewhere saves, and Escape cancels. An empty name restores "快捷入口". Chinese IME candidate input is respected. Choosing rename from the management window hides it and starts editing at the desktop title. Custom names are saved beside the EXE and persist when collapsed or restarted.
+- Drag one or more files, shortcuts, or folders from Explorer onto a group to add entries. The border highlights and the header says "松开添加" while a drop is accepted. Dropping on a collapsed header adds entries and expands it. An entry already saved in another group moves to the target group; one already in the target group only shows "已在此分组中". Original files are never moved or copied.
+- Right-click an icon and choose "移除入口（保留原文件）" to remove only its saved entry. An empty group stays empty across restarts.
 - Toggle "开机自启动" in the management window or tray menu. It defaults off and uses only the current user's `Software\Microsoft\Windows\CurrentVersion\Run\DeskDecor` value with the quoted current EXE path. Turning it off removes that value. Startup checks remove a registration that points to a different location; a two-second check while running also removes it if the original EXE path disappears. A tray notification and settings text explain that autostart was disabled because the location changed. It stays off until explicitly enabled again. When the app is closed, movement is detected the next time the user manually launches it; no background helper is installed.
 - The transparent popup is owned by the Windows desktop and positioned immediately above it, so regular application windows cover it. It never uses TopMost and does not activate when clicked or dragged.
 - Toggle taskbar transparency and native desktop icon visibility from the tray menu or settings window. Taskbar changes are restored when the app exits, including abnormal process exit via ExplorerTAP's process watcher. Taskbar effects are applied per toggle or taskbar recreation event; background refresh does not reapply them or broadcast theme changes.

@@ -27,6 +27,8 @@ namespace DeskDecor
         private ToolStripMenuItem _transparentTaskbarMenu;
         private ToolStripMenuItem _hideIconsMenu;
         private ToolStripMenuItem _startupMenu;
+        private ToolStripMenuItem _showOverlayMenu;
+        private ToolStripMenuItem _layoutLockedMenu;
         private SettingsForm _settingsForm;
         private bool _visible = true;
         private bool _syncingFeatureMenus;
@@ -67,6 +69,11 @@ namespace DeskDecor
             {
                 if (_settingsForm != null && !_settingsForm.IsDisposed) _settingsForm.RefreshItems();
             };
+            _overlay.OptionsChanged += delegate
+            {
+                SyncOptionsControls();
+                SaveSettings(this, EventArgs.Empty);
+            };
             _overlay.Show();
             _messageWindow = new ShowSettingsMessageWindow();
             _messageWindow.ShowSettingsRequested += delegate { ShowSettings(false); };
@@ -77,10 +84,18 @@ namespace DeskDecor
             }, null, Timeout.Infinite, false);
 
             ContextMenuStrip menu = new ContextMenuStrip();
-            menu.Items.Add("添加快捷方式...", null, delegate { ShowSettings(false); _settingsForm.BeginAddShortcut(); });
-            menu.Items.Add("添加文件夹...", null, delegate { ShowSettings(false); _settingsForm.BeginAddFolder(); });
-            menu.Items.Add("管理桌面项目...", null, delegate { ShowSettings(false); });
-            menu.Items.Add("显示/隐藏组件", null, delegate { ToggleVisible(); });
+            menu.Items.Add("打开 DeskDecor", null, delegate { ShowSettings(false); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("添加文件…", null, delegate { ShowSettings(false); _settingsForm.BeginAddShortcut(); });
+            menu.Items.Add("添加文件夹…", null, delegate { ShowSettings(false); _settingsForm.BeginAddFolder(); });
+            menu.Items.Add(new ToolStripSeparator());
+            _showOverlayMenu = new ToolStripMenuItem("显示桌面分组") { Checked = _visible };
+            _showOverlayMenu.Click += delegate { ToggleVisible(); };
+            menu.Items.Add(_showOverlayMenu);
+            _layoutLockedMenu = new ToolStripMenuItem("锁定分组位置") { Checked = settings.LayoutLocked };
+            _layoutLockedMenu.Click += delegate { _overlay.SetLayoutLocked(!settings.LayoutLocked); };
+            menu.Items.Add(_layoutLockedMenu);
+            menu.Items.Add(new ToolStripSeparator());
             _transparentTaskbarMenu = new ToolStripMenuItem("任务栏透明") { CheckOnClick = true, Checked = _features.TaskbarTransparent };
             _transparentTaskbarMenu.CheckedChanged += delegate
             {
@@ -109,10 +124,11 @@ namespace DeskDecor
             menu.Items.Add(_startupMenu);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出", null, delegate { ExitThread(); });
+            MenuStyle.Apply(menu);
 
             _tray = new NotifyIcon();
-            _tray.Text = "桌面小组件";
-            _appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
+            _tray.Text = EntryActions.AppName;
+            _appIcon = AppIcon.Load(SystemInformation.SmallIconSize);
             _tray.Icon = _appIcon;
             _tray.ContextMenuStrip = menu;
             _tray.Visible = true;
@@ -159,6 +175,12 @@ namespace DeskDecor
                     _overlay.RefreshItemsLayout();
                     SaveSettings(this, EventArgs.Empty);
                 };
+                _settingsForm.OptionsChanged += delegate
+                {
+                    _overlay.RefreshOptions();
+                    SyncOptionsControls();
+                    SaveSettings(this, EventArgs.Empty);
+                };
                 _settingsForm.AddGroupRequested += delegate
                 {
                     _overlay.AddGroup("新分组 " + (_overlay.Settings.Groups.Count + 1));
@@ -171,7 +193,7 @@ namespace DeskDecor
                 _settingsForm.RenameGroupRequested += delegate
                 {
                     _visible = true;
-                    _settingsForm.SetOverlayVisible(true);
+                    SyncOptionsControls();
                     _settingsForm.Hide();
                     _overlay.ShowDesktopSurface();
                     _overlay.RenameGroup();
@@ -197,7 +219,7 @@ namespace DeskDecor
                     SyncFeatureControls(_features.TaskbarTransparent, _features.DesktopIconsHidden);
                 };
             }
-            _settingsForm.SetOverlayVisible(_visible);
+            SyncOptionsControls();
             _overlay.SetActiveGroup(_overlay.Settings.ActiveGroupId);
             CheckStartupLocation(true);
             UpdateStartupControls();
@@ -209,13 +231,20 @@ namespace DeskDecor
             // appearance edits, unless the user explicitly hides the widgets.
             if (_visible) _overlay.ShowDesktopSurface();
             _settingsForm.WindowState = FormWindowState.Normal;
-            _settingsForm.TopMost = true;
+            _settingsForm.TopMost = false;
             Native.ShowWindow(_settingsForm.Handle, Native.SW_SHOW);
-            Native.SetWindowPos(_settingsForm.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0,
-                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
             _settingsForm.Activate();
             Native.SetForegroundWindow(_settingsForm.Handle);
             if (addFolder) _settingsForm.BeginAddFolder();
+        }
+
+        private void SyncOptionsControls()
+        {
+            if (_showOverlayMenu != null) _showOverlayMenu.Checked = _visible;
+            if (_layoutLockedMenu != null) _layoutLockedMenu.Checked = _overlay.Settings.LayoutLocked;
+            if (_settingsForm == null || _settingsForm.IsDisposed) return;
+            _settingsForm.SetOverlayVisible(_visible);
+            _settingsForm.RefreshOptions();
         }
 
         private void SyncFeatureControls(bool transparentTaskbar, bool hideDesktopIcons)
@@ -316,19 +345,7 @@ namespace DeskDecor
 
         private void OpenItem(object sender, DesktopItem item)
         {
-            try
-            {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-                {
-                    FileName = item.Path,
-                    UseShellExecute = true
-                });
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show("无法打开项目：\r\n" + ex.Message, "桌面小组件",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+            EntryActions.Open(item);
         }
 
         private void ToggleVisible()
@@ -336,8 +353,7 @@ namespace DeskDecor
             _visible = !_visible;
             if (_visible) _overlay.ShowDesktopSurface();
             else _overlay.Hide();
-            if (_settingsForm != null && !_settingsForm.IsDisposed)
-                _settingsForm.SetOverlayVisible(_visible);
+            SyncOptionsControls();
         }
 
         protected override void ExitThreadCore()
@@ -350,8 +366,10 @@ namespace DeskDecor
             if (_settingsForm != null) _settingsForm.Dispose();
             _overlay.Dispose();
             _tray.Visible = false;
+            ContextMenuStrip menu = _tray.ContextMenuStrip;
             _tray.Dispose();
-            _appIcon.Dispose();
+            if (menu != null) menu.Dispose();
+            if (_appIcon != null) _appIcon.Dispose();
             base.ExitThreadCore();
         }
     }

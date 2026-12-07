@@ -49,9 +49,22 @@ namespace DeskDecor
         }
     }
 
+    // Stored as an int so a value written by a newer version cannot make this
+    // version reject the whole settings file.
+    public static class LabelModes
+    {
+        public const int SingleLine = 0;
+        public const int TwoLines = 1;
+        public const int Hidden = 2;
+    }
+
     [Serializable]
     public sealed class AppSettings
     {
+        public const int MinimumIconSize = 16;
+        public const int MaximumIconSize = 48;
+        public const int MaximumBackdropOpacity = 80;
+
         public List<DesktopItem> Items { get; set; }
         public GroupLayout Group { get; set; }
         public List<GroupLayout> Groups { get; set; }
@@ -61,6 +74,12 @@ namespace DeskDecor
         public bool DesktopInitialized { get; set; }
         public int IconSize { get; set; }
         public int Opacity { get; set; }
+        public int LabelMode { get; set; }
+        // Percentage of a dark fill behind each group. 0 keeps groups transparent.
+        public int BackdropOpacity { get; set; }
+        public bool HideShortcutArrows { get; set; }
+        public bool LayoutLocked { get; set; }
+        public bool SingleClickOpen { get; set; }
 
         public AppSettings()
         {
@@ -70,12 +89,15 @@ namespace DeskDecor
             IconSize = 24;
             Opacity = 100;
             TaskbarTransparent = false;
+            LabelMode = LabelModes.SingleLine;
         }
 
         public void Normalize()
         {
-            IconSize = Math.Max(16, Math.Min(32, IconSize <= 0 ? 24 : IconSize));
+            IconSize = Math.Max(MinimumIconSize, Math.Min(MaximumIconSize, IconSize <= 0 ? 24 : IconSize));
             Opacity = Math.Max(25, Math.Min(100, Opacity <= 0 ? 100 : Opacity));
+            if (LabelMode < LabelModes.SingleLine || LabelMode > LabelModes.Hidden) LabelMode = LabelModes.SingleLine;
+            BackdropOpacity = Math.Max(0, Math.Min(MaximumBackdropOpacity, BackdropOpacity));
             if (Items == null) Items = new List<DesktopItem>();
             if (Group == null) Group = new GroupLayout();
             if (Groups == null) Groups = new List<GroupLayout>();

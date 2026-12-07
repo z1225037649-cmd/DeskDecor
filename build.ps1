@@ -15,6 +15,7 @@ $args = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/codepage
   ('/resource:' + $engine + ',DeskDecor.ExplorerTAP.dll'),
   ('/resource:' + (Join-Path $root 'LICENSE.md') + ',DeskDecor.LICENSE.md'),
   ('/resource:' + (Join-Path $root 'THIRD-PARTY-NOTICES.md') + ',DeskDecor.THIRD-PARTY-NOTICES.md'),
+  ('/resource:' + $icon + ',DeskDecor.AppIcon.ico'),
   ('/win32manifest:' + (Join-Path $root 'app.manifest')),
   ('/win32icon:' + $icon),
   '/r:System.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Xml.dll',

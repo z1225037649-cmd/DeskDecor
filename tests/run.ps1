@@ -38,7 +38,7 @@ try {
     $layoutOutput = Join-Path $testRoot 'DesktopLayoutRecoveryRegression.exe'
     & $compiler /nologo /target:exe /platform:x64 /r:System.dll /r:System.Drawing.dll /codepage:65001 ("/out:" + $layoutOutput) `
         (Join-Path $projectRoot 'DesktopItem.cs') (Join-Path $projectRoot 'DesktopLayoutRecovery.cs') (Join-Path $projectRoot 'MonitorDpi.cs') `
-        (Join-Path $PSScriptRoot 'DesktopLayoutRecoveryRegression.cs')
+        (Join-Path $projectRoot 'TileMetrics.cs') (Join-Path $PSScriptRoot 'DesktopLayoutRecoveryRegression.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Desktop layout recovery regression compilation failed' }
     & $layoutOutput
     if ($LASTEXITCODE -ne 0) { throw 'Desktop layout recovery regression tests failed' }

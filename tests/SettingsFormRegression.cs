@@ -1,4 +1,5 @@
 using System;
+using System.Drawing;
 using System.Reflection;
 using System.Windows.Forms;
 using DeskDecor;
@@ -87,6 +88,36 @@ internal static class SettingsFormRegression
                     "Filtering and group selection must not mutate entry data or emit an entry edit");
                 Expect(!form.Visible && !form.IsHandleCreated && !overlay.Visible && !overlay.IsHandleCreated,
                     "Control regressions must not show or attach desktop windows");
+
+                IntPtr hiddenList = list.Handle;
+                Field<CheckBox>(form, "_searchAllGroups").Checked = true;
+                var images = Field<ImageList>(form, "_images");
+                var cache = Field<ShellIconCache>(form, "_icons");
+                int iconSize = images.ImageSize.Width;
+                Bitmap removed = cache.GetScaled(sourceItem.Path, iconSize);
+                Bitmap retained = cache.GetScaled(targetItem.Path, iconSize);
+                Expect(images.Images.Count == 3, "The all-groups list must load every entry's icon");
+                search.Text = "no matching entries";
+                Expect(list.Items.Count == 0 && images.Images.Count == 3,
+                    "Filtering entries must retain icons for paths still present in settings");
+                settings.Items.Remove(sourceItem);
+                form.RefreshItems();
+                Expect(!images.Images.ContainsKey(sourceItem.Path) && images.Images.Count == 2,
+                    "Removing an entry must release its ImageList copy even while the list is filtered");
+                bool disposed = false;
+                try { removed.GetPixel(0, 0); }
+                catch (ArgumentException) { disposed = true; }
+                catch (ObjectDisposedException) { disposed = true; }
+                Expect(disposed && ReferenceEquals(retained, cache.GetScaled(targetItem.Path, iconSize)),
+                    "Removing an entry must release its cached bitmap and preserve other groups' icons");
+                settings.Items.Add(sourceItem);
+                form.RefreshItems();
+                search.Text = string.Empty;
+                Expect(images.Images.ContainsKey(sourceItem.Path) && images.Images.Count == 3 &&
+                    !ReferenceEquals(removed, cache.GetScaled(sourceItem.Path, iconSize)),
+                    "Re-adding a removed entry must extract a fresh icon");
+                Expect(hiddenList != IntPtr.Zero && !form.Visible && !list.Visible && !overlay.IsHandleCreated,
+                    "Icon lifecycle checks must keep the settings controls hidden");
             }
             Console.WriteLine("PASS: settings search isolates groups and matches labels and paths without editing entries");
             Console.WriteLine("PASS: settings group selection notifies the overlay once and refresh does not recurse (no visible test windows)");

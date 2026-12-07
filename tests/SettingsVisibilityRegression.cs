@@ -80,19 +80,47 @@ internal static class SettingsVisibilityRegression
         Expect(overlay.Visible == visible && Native.IsWindowVisible(overlay.Handle) == visible, message);
     }
 
-    private static void Click(SettingsForm form, string text)
+    private static Button FindButton(Control parent, string text)
     {
-        foreach (Control control in form.Controls)
+        foreach (Control control in parent.Controls)
         {
             Button button = control as Button;
-            if (button != null && button.Text == text)
+            if (button != null && button.Text == text) return button;
+            Button nested = FindButton(control, text);
+            if (nested != null) return nested;
+        }
+        return null;
+    }
+
+    private static void Click(SettingsForm form, string text)
+    {
+        Button button = FindButton(form, text);
+        if (button == null) throw new Exception("Missing real settings button: " + text);
+        button.PerformClick();
+        Application.DoEvents();
+    }
+
+    // The overlay visibility option is a check box; toggle it like a user click.
+    private static void SetOverlayOption(SettingsForm form, bool visible)
+    {
+        CheckBox option = Field<CheckBox>(form, "_overlayVisible");
+        Expect(option.Checked != visible, "The overlay option must reflect the current surface state before toggling");
+        option.Checked = visible;
+        Application.DoEvents();
+        Expect(option.Checked == visible, "The overlay option must keep the state the user chose");
+    }
+
+    private static void SelectIconSize(SettingsForm form, int size)
+    {
+        ComboBox sizes = Field<ComboBox>(form, "_iconSize");
+        for (int i = 0; i < sizes.Items.Count; i++)
+            if (sizes.GetItemText(sizes.Items[i]).Contains(size.ToString()))
             {
-                button.PerformClick();
+                sizes.SelectedIndex = i;
                 Application.DoEvents();
                 return;
             }
-        }
-        throw new Exception("Missing real settings button: " + text);
+        throw new Exception("Missing icon size preset: " + size);
     }
 
     // Read the bitmap already rendered by the production event chain; do not
@@ -138,7 +166,7 @@ internal static class SettingsVisibilityRegression
                 ExpectOverlay(overlay, true, "Repeated opening must keep the desktop surface visible");
 
                 string before = RenderedDigest(overlay);
-                Field<NumericUpDown>(form, "_iconSize").Value = 32;
+                SelectIconSize(form, 32);
                 Expect(overlay.Settings.IconSize == 32 && SettingsStore.Load(path).IconSize == 32,
                     "Changing the real icon-size control must immediately update and save settings");
                 string resized = RenderedDigest(overlay);
@@ -146,8 +174,37 @@ internal static class SettingsVisibilityRegression
                 Field<NumericUpDown>(form, "_opacity").Value = 35;
                 Expect(overlay.Settings.Opacity == 35 && SettingsStore.Load(path).Opacity == 35,
                     "Changing the real opacity control must immediately update and save settings");
-                Expect(resized != RenderedDigest(overlay), "Changing opacity must immediately repaint the existing surface");
+                string faded = RenderedDigest(overlay);
+                Expect(resized != faded, "Changing opacity must immediately repaint the existing surface");
+                Field<NumericUpDown>(form, "_backdrop").Value = 40;
+                Expect(overlay.Settings.BackdropOpacity == 40 && SettingsStore.Load(path).BackdropOpacity == 40,
+                    "Changing the real backdrop control must immediately update and save settings");
+                Expect(faded != RenderedDigest(overlay), "Changing the backdrop must immediately repaint the existing surface");
+                Field<CheckBox>(form, "_layoutLocked").Checked = true;
+                Expect(overlay.Settings.LayoutLocked && SettingsStore.Load(path).LayoutLocked,
+                    "Locking the layout in settings must update and save settings");
+                var lockMenu = Field<ToolStripMenuItem>(context, "_layoutLockedMenu");
+                Expect(lockMenu.Checked, "Locking from settings must immediately check the tray menu");
+                Field<CheckBox>(form, "_layoutLocked").Checked = false;
+                Expect(!SettingsStore.Load(path).LayoutLocked && !lockMenu.Checked,
+                    "Unlocking the layout must be saved and synchronized to the tray");
+                lockMenu.PerformClick();
+                Expect(Field<CheckBox>(form, "_layoutLocked").Checked && SettingsStore.Load(path).LayoutLocked,
+                    "Locking from the tray must update settings and persist immediately");
+                overlay.SetLayoutLocked(false);
+                Expect(!Field<CheckBox>(form, "_layoutLocked").Checked && !lockMenu.Checked && !SettingsStore.Load(path).LayoutLocked,
+                    "Unlocking from the desktop must update both controls and persist immediately");
+                Field<CheckBox>(form, "_singleClick").Checked = true;
+                Expect(overlay.Settings.SingleClickOpen && SettingsStore.Load(path).SingleClickOpen,
+                    "The single-click option must save through the real application event chain");
+                string withLabels = RenderedDigest(overlay);
+                Field<ComboBox>(form, "_labelMode").SelectedIndex = LabelModes.Hidden;
+                Expect(SettingsStore.Load(path).LabelMode == LabelModes.Hidden && withLabels != RenderedDigest(overlay),
+                    "Changing label mode must repaint and persist immediately");
+                Field<CheckBox>(form, "_hideArrows").Checked = true;
+                Expect(SettingsStore.Load(path).HideShortcutArrows, "The shortcut-arrow preference must be saved");
                 ExpectOverlay(overlay, true, "Appearance edits must keep the surface visible");
+                Expect(!form.TopMost, "The settings window must not stay above other windows after opening");
 
                 Click(form, "完成");
                 Expect(!form.Visible, "Done must hide settings");
@@ -161,7 +218,10 @@ internal static class SettingsVisibilityRegression
                 form = OpenSettings(context);
                 ExpectOverlay(overlay, true, "Recreating closed settings must retain the visible surface");
 
-                Click(form, "隐藏组件");
+                var showMenu = Field<ToolStripMenuItem>(context, "_showOverlayMenu");
+                Expect(showMenu.Checked, "The tray must initially show the visible surface state");
+                SetOverlayOption(form, false);
+                Expect(!showMenu.Checked, "Hiding from settings must update the tray check mark");
                 ExpectOverlay(overlay, false, "The explicit hide toggle must hide the surface");
                 OpenSettings(context);
                 ExpectOverlay(overlay, false, "Repeated opening must respect explicit hiding");
@@ -174,11 +234,17 @@ internal static class SettingsVisibilityRegression
                 ExpectOverlay(overlay, false, "Closing settings must respect explicit hiding");
                 form = OpenSettings(context);
                 ExpectOverlay(overlay, false, "Recreating closed settings must respect explicit hiding");
-                Click(form, "显示组件");
+                SetOverlayOption(form, true);
                 ExpectOverlay(overlay, true, "The explicit show toggle must restore the surface while settings stays open");
-                Expect(form.Visible, "Showing the surface must leave settings open");
+                Expect(form.Visible && showMenu.Checked, "Showing the surface must leave settings open and check the tray menu");
+                showMenu.PerformClick();
+                ExpectOverlay(overlay, false, "Hiding from the tray must hide the surface");
+                Expect(!Field<CheckBox>(form, "_overlayVisible").Checked, "The tray hide command must update settings");
+                showMenu.PerformClick();
+                ExpectOverlay(overlay, true, "Showing from the tray must restore the surface");
+                Expect(Field<CheckBox>(form, "_overlayVisible").Checked, "The tray show command must update settings");
                 Console.WriteLine("PASS: real settings open/reopen/Done/Close preserve visible and explicitly hidden surfaces");
-                Console.WriteLine("PASS: icon size and opacity immediately repaint the layered bitmap and persist through the real event chain");
+                Console.WriteLine("PASS: icon size, opacity and backdrop immediately repaint the layered bitmap and persist through the real event chain");
             }
             finally { if (context != null) context.ExitThread(); }
         }

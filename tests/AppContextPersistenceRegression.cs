@@ -17,6 +17,18 @@ internal static class AppContextPersistenceRegression
     private static void Expect(bool condition, string message)
     { if (!condition) throw new Exception(message); }
 
+    private static Button FindButton(Control parent, string text)
+    {
+        foreach (Control control in parent.Controls)
+        {
+            Button button = control as Button;
+            if (button != null && button.Text == text) return button;
+            Button nested = FindButton(control, text);
+            if (nested != null) return nested;
+        }
+        return null;
+    }
+
     [STAThread] private static void Main()
     {
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
@@ -41,9 +53,7 @@ internal static class AppContextPersistenceRegression
                     .Invoke(context, new object[] { false });
                 var form = (SettingsForm)typeof(DeskDecor.AppContext).GetField("_settingsForm", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
                 var overlay = (OverlayForm)typeof(DeskDecor.AppContext).GetField("_overlay", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
-                Button delete = null;
-                foreach (Control control in form.Controls)
-                    if (control is Button && control.Text == "删除分组") delete = (Button)control;
+                Button delete = FindButton(form, "删除分组");
                 Expect(delete != null, "The real settings delete button must exist");
                 byte[] before = File.ReadAllBytes(path);
                 typeof(Control).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic)
@@ -56,6 +66,34 @@ internal static class AppContextPersistenceRegression
                 Expect(!form.Visible && !overlay.Visible && !overlay.IsHandleCreated,
                     "Application event-chain checks must not show or attach test windows");
                 Console.WriteLine("PASS: actual AppContext deletion event chain saves once and retains the exact pre-deletion backup");
+
+                string importedPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "imported.txt");
+                File.WriteAllText(importedPath, "cross-group import fixture");
+                overlay.AddGroup("Drop target");
+                GroupLayout dropTarget = overlay.Settings.Groups.Find(group => group.Id != target.Id);
+                dropTarget.Collapsed = true;
+                overlay.SetActiveGroup(target.Id);
+                before = File.ReadAllBytes(path);
+                EntryImportResult imported = overlay.ImportInto(dropTarget, new[] { importedPath });
+                current = SettingsStore.Load(path);
+                Expect(imported.Changed && current.ActiveGroupId == dropTarget.Id && current.Items.Count == 3 &&
+                    current.Items.Exists(item => item.Path == importedPath && item.GroupId == dropTarget.Id) &&
+                    !current.Groups.Find(group => group.Id == dropTarget.Id).Collapsed,
+                    "Importing into an inactive collapsed group must select, expand and save that group with its new entry");
+                Expect(form.ActiveGroupId == dropTarget.Id &&
+                    Convert.ToBase64String(before) == Convert.ToBase64String(File.ReadAllBytes(path + ".bak")),
+                    "A cross-group drop must refresh the selector and retain the exact pre-import configuration");
+
+                overlay.SetActiveGroup(target.Id);
+                before = File.ReadAllBytes(path);
+                string movedPath = overlay.Settings.Items[0].Path;
+                overlay.ImportInto(dropTarget, new[] { movedPath });
+                current = SettingsStore.Load(path);
+                Expect(current.Items.Count == 3 && current.Items.Exists(item => item.Path == movedPath && item.GroupId == dropTarget.Id) &&
+                    current.Items[current.Items.Count - 1].Path == movedPath &&
+                    Convert.ToBase64String(before) == Convert.ToBase64String(File.ReadAllBytes(path + ".bak")),
+                    "Moving an existing entry through a drop must preserve its pre-move assignment in the backup");
+                Console.WriteLine("PASS: cross-group imports and moves save once and preserve the exact pre-drop backup");
             }
             catch (Exception error)
             {

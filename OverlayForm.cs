@@ -11,10 +11,11 @@ namespace DeskDecor
     internal sealed class OverlayForm : Form
     {
         private int Scale(int value) { return MonitorDpi.Scale(value, ActiveGroup.Dpi); }
-        private int TileWidth { get { return Scale(76); } }
-        private int TileHeight { get { return Scale(66); } }
-        private int ColumnPitch { get { return Scale(82); } }
-        private int RowPitch { get { return Scale(76); } }
+        private TileMetrics Metrics { get { return TileMetrics.For(ActiveGroup.Dpi, Settings); } }
+        private int TileWidth { get { return Metrics.TileWidth; } }
+        private int TileHeight { get { return Metrics.TileHeight; } }
+        private int ColumnPitch { get { return Metrics.ColumnPitch; } }
+        private int RowPitch { get { return Metrics.RowPitch; } }
         private int GroupPadding { get { return Scale(18); } }
         private int ResizeHandleSize { get { return Scale(22); } }
         private int GroupHeaderHeight { get { return Scale(34); } }
@@ -23,18 +24,30 @@ namespace DeskDecor
         private readonly ShellIconCache _icons = new ShellIconCache();
         private readonly Font _labelFont = new Font("Microsoft YaHei UI", 12F, FontStyle.Regular, GraphicsUnit.Pixel);
         private readonly ToolTip _tooltip = new ToolTip { InitialDelay = 650, ReshowDelay = 250, AutoPopDelay = 6000, ShowAlways = true };
+        // Hover state belongs to the group under the pointer. It never changes the
+        // active group; only a click, a drop or the settings window does that.
         private DesktopItem _hoveredItem;
-        private bool _groupHovered;
+        private string _hoverGroupId;
         private bool _resizeHovered;
         private bool _collapseHovered;
         private bool _titleHovered;
-        private InlineTitleEditor _titleEditor;
+        private InlineTitleEditor _editor;
+        private string _editingGroupId;
+        private DesktopItem _editingItem;
         private bool _collapsePressed;
-        private bool _externalDropHover;
+        private string _dropGroupId;
         private bool _suppressContextMenu;
         private readonly ContextMenuStrip _itemMenu = new ContextMenuStrip();
         private readonly ContextMenuStrip _headerMenu = new ContextMenuStrip();
+        private ToolStripMenuItem _moveMenu;
+        private ToolStripMenuItem _lockMenu;
+        private ToolStripMenuItem _deleteGroupMenu;
         private DesktopItem _contextItem;
+        // A press on an entry while the layout is locked: no reordering, only a click.
+        private DesktopItem _pressedItem;
+        private string _noticeGroupId;
+        private string _noticeText;
+        private readonly Timer _noticeTimer = new Timer { Interval = 1800 };
         private readonly Dictionary<LabelGeometryKey, LabelGeometry> _labelGeometry =
             new Dictionary<LabelGeometryKey, LabelGeometry>();
         private readonly Queue<LabelGeometryKey> _labelGeometryOrder = new Queue<LabelGeometryKey>();
@@ -46,7 +59,7 @@ namespace DeskDecor
         private readonly Timer _dragCancelTimer = new Timer { Interval = 40 };
         private Point _dragStart;
         private GroupLayout _groupStart;
-        private readonly System.Collections.Generic.List<Point> _itemStart = new System.Collections.Generic.List<Point>();
+        private readonly List<Point> _itemStart = new List<Point>();
         private Rectangle _lastDesktopBounds;
         private string _selectedGroupId;
         private GroupLayout _renderingGroup;
@@ -58,11 +71,8 @@ namespace DeskDecor
             get
             {
                 if (_renderingGroup != null) return _renderingGroup;
-                if (Settings.Groups != null)
-                    foreach (GroupLayout group in Settings.Groups)
-                        if (group != null && string.Equals(group.Id, _selectedGroupId, StringComparison.OrdinalIgnoreCase))
-                            return group;
-                return Settings.Group;
+                GroupLayout selected = FindGroup(_selectedGroupId);
+                return selected ?? Settings.Group;
             }
         }
         public event EventHandler<DesktopItem> ItemActivated;
@@ -70,6 +80,8 @@ namespace DeskDecor
         public event EventHandler ItemsChanged;
         public event EventHandler ActiveGroupChanged;
         public event EventHandler GroupTitleChanged;
+        // Raised after the desktop menu changes a preference such as the layout lock.
+        public event EventHandler OptionsChanged;
 
         public OverlayForm(AppSettings settings)
         {
@@ -91,15 +103,14 @@ namespace DeskDecor
             foreach (GroupLayout group in Settings.Groups) EnsureGroupBounds(group);
             LayoutWasRecovered = RestoreLayoutToVisibleMonitor();
             foreach (GroupLayout group in Settings.Groups) LayoutItemsInGroup(group);
-            _itemMenu.Font = new Font("Microsoft YaHei UI", 9F);
-            _itemMenu.Items.Add("移除图标（保留原文件）", null, delegate
+            BuildMenus();
+            _noticeTimer.Tick += delegate
             {
-                DesktopItem target = _contextItem;
-                _contextItem = null;
-                if (DesktopEntries.Remove(Settings, target)) NotifyItemsChanged();
-            });
-            _itemMenu.Closed += delegate { _tooltip.Active = true; };
-            _headerMenu.Items.Add("修改分组名称", null, delegate { RenameGroup(); });
+                _noticeTimer.Stop();
+                _noticeGroupId = null;
+                _noticeText = null;
+                Redraw();
+            };
             _dragCancelTimer.Tick += delegate
             {
                 // The desktop surface does not take keyboard focus. Check Escape
@@ -110,6 +121,69 @@ namespace DeskDecor
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
+
+        private void BuildMenus()
+        {
+            _itemMenu.Items.Add("打开", null, delegate
+            {
+                DesktopItem target = _contextItem;
+                if (target != null && Settings.Items.Contains(target) && ItemActivated != null) ItemActivated(this, target);
+            });
+            _itemMenu.Items.Add("打开所在文件夹", null, delegate { EntryActions.ShowInFolder(_contextItem); });
+            _itemMenu.Items.Add("重命名…", null, delegate { RenameItem(_contextItem); });
+            _moveMenu = new ToolStripMenuItem("移动到分组");
+            _itemMenu.Items.Add(_moveMenu);
+            _itemMenu.Items.Add(new ToolStripSeparator());
+            ToolStripItem remove = _itemMenu.Items.Add("移除入口（保留原文件）", null, delegate
+            {
+                DesktopItem target = _contextItem;
+                _contextItem = null;
+                if (DesktopEntries.Remove(Settings, target)) NotifyItemsChanged();
+            });
+            MenuStyle.MarkDanger(remove);
+            _itemMenu.Closed += delegate { _tooltip.Active = true; };
+
+            _headerMenu.Items.Add("重命名分组", null, delegate { RenameGroup(); });
+            _headerMenu.Items.Add("新建分组", null, delegate { AddGroupFromDesktop(); });
+            _headerMenu.Items.Add("自动排列", null, delegate { ArrangeItems(); });
+            _lockMenu = new ToolStripMenuItem("锁定分组位置");
+            _lockMenu.Click += delegate { SetLayoutLocked(!Settings.LayoutLocked); };
+            _headerMenu.Items.Add(_lockMenu);
+            _headerMenu.Items.Add(new ToolStripSeparator());
+            _deleteGroupMenu = new ToolStripMenuItem("删除分组（入口移到其他分组）");
+            _deleteGroupMenu.Click += delegate { RemoveActiveGroup(); };
+            MenuStyle.MarkDanger(_deleteGroupMenu);
+            _headerMenu.Items.Add(_deleteGroupMenu);
+            _headerMenu.Closed += delegate { _tooltip.Active = true; };
+            MenuStyle.Apply(_itemMenu);
+            MenuStyle.Apply(_headerMenu);
+        }
+
+        private void ShowItemMenu(DesktopItem item, Point location)
+        {
+            _contextItem = item;
+            var stale = new List<ToolStripItem>();
+            foreach (ToolStripItem old in _moveMenu.DropDownItems) stale.Add(old);
+            _moveMenu.DropDownItems.Clear();
+            foreach (ToolStripItem old in stale) old.Dispose();
+            foreach (GroupLayout group in Settings.Groups)
+            {
+                if (string.Equals(group.Id, item.GroupId, StringComparison.OrdinalIgnoreCase)) continue;
+                GroupLayout destination = group;
+                _moveMenu.DropDownItems.Add(destination.DisplayTitle, null, delegate { MoveItemToGroup(item, destination.Id); });
+            }
+            _moveMenu.Visible = _moveMenu.DropDownItems.Count > 0;
+            _tooltip.Active = false;
+            _itemMenu.Show(this, location);
+        }
+
+        private void ShowGroupMenu(Point location)
+        {
+            _lockMenu.Checked = Settings.LayoutLocked;
+            _deleteGroupMenu.Enabled = Settings.Groups.Count > 1;
+            _tooltip.Active = false;
+            _headerMenu.Show(this, location);
+        }
 
         private void AddDefaultDesktopItems()
         {
@@ -135,6 +209,37 @@ namespace DeskDecor
             catch { }
         }
 
+        private GroupLayout FindGroup(string id)
+        {
+            if (Settings.Groups != null && id != null)
+                foreach (GroupLayout group in Settings.Groups)
+                    if (group != null && string.Equals(group.Id, id, StringComparison.OrdinalIgnoreCase))
+                        return group;
+            return null;
+        }
+
+        // Evaluates the geometry helpers for one group, restoring the previous
+        // group afterwards so the scopes can nest.
+        private GroupScope ForGroup(GroupLayout group) { return new GroupScope(this, group); }
+
+        private struct GroupScope : IDisposable
+        {
+            private readonly OverlayForm _owner;
+            private readonly GroupLayout _previous;
+            public GroupScope(OverlayForm owner, GroupLayout group)
+            {
+                _owner = owner;
+                _previous = owner._renderingGroup;
+                owner._renderingGroup = group;
+            }
+            public void Dispose() { _owner._renderingGroup = _previous; }
+        }
+
+        private bool IsGroup(GroupLayout group, string id)
+        {
+            return group != null && id != null && string.Equals(group.Id, id, StringComparison.OrdinalIgnoreCase);
+        }
+
         private void EnsureGroupBounds()
         {
             EnsureGroupBounds(ActiveGroup);
@@ -142,44 +247,29 @@ namespace DeskDecor
 
         private void EnsureGroupBounds(GroupLayout group)
         {
-            string previous = _selectedGroupId;
-            _selectedGroupId = group.Id;
-            if (ActiveGroup.Width > 0 && ActiveGroup.Height > 0)
+            if (group.Width > 0 && group.Height > 0) return;
+            using (ForGroup(group))
             {
-                _selectedGroupId = previous;
-                return;
+                List<DesktopItem> items = DisplayItems();
+                int left = int.MaxValue, top = int.MaxValue, right = 0, bottom = 0;
+                foreach (DesktopItem item in items)
+                {
+                    left = Math.Min(left, item.X);
+                    top = Math.Min(top, item.Y);
+                    right = Math.Max(right, item.X + TileWidth);
+                    bottom = Math.Max(bottom, item.Y + TileHeight);
+                }
+                if (left == int.MaxValue)
+                {
+                    group.X = 20; group.Y = 20;
+                    group.Width = 300; group.Height = 180;
+                    return;
+                }
+                group.X = Math.Max(8, left - 12);
+                group.Y = Math.Max(8, top - GroupHeaderHeight - 8);
+                group.Width = right - group.X + 12;
+                group.Height = bottom - group.Y + 12;
             }
-            if (DisplayItems().Count == 0)
-            {
-                ActiveGroup.X = 20;
-                ActiveGroup.Y = 20;
-                ActiveGroup.Width = 300;
-                ActiveGroup.Height = 180;
-                _selectedGroupId = previous;
-                return;
-            }
-
-            int left = int.MaxValue, top = int.MaxValue, right = 0, bottom = 0;
-            foreach (DesktopItem item in DisplayItems())
-            {
-                if (IsDesktopMetadata(item.Path)) continue;
-                left = Math.Min(left, item.X);
-                top = Math.Min(top, item.Y);
-                right = Math.Max(right, item.X + TileWidth);
-                bottom = Math.Max(bottom, item.Y + TileHeight);
-            }
-            if (left == int.MaxValue)
-            {
-                ActiveGroup.X = 20; ActiveGroup.Y = 20;
-                ActiveGroup.Width = 300; ActiveGroup.Height = 180;
-                _selectedGroupId = previous;
-                return;
-            }
-            ActiveGroup.X = Math.Max(8, left - 12);
-            ActiveGroup.Y = Math.Max(8, top - GroupHeaderHeight - 8);
-            ActiveGroup.Width = right - ActiveGroup.X + 12;
-            ActiveGroup.Height = bottom - ActiveGroup.Y + 12;
-            _selectedGroupId = previous;
         }
 
         public void InvalidateSurface() { Redraw(); }
@@ -247,7 +337,7 @@ namespace DeskDecor
         private bool RestoreLayoutToVisibleMonitor()
         {
             Rectangle virtualScreen = SystemInformation.VirtualScreen;
-            var areas = new System.Collections.Generic.List<Rectangle>();
+            var areas = new List<Rectangle>();
             foreach (Screen screen in Screen.AllScreens)
             {
                 Rectangle area = screen.WorkingArea;
@@ -263,7 +353,7 @@ namespace DeskDecor
                     virtualScreen.Top + group.Y + MonitorDpi.Scale(34, group.Dpi) / 2));
                 if (MonitorDpi.UpdateGroupDpi(group, groupItems, dpi, MonitorDpi.Scale(150, dpi), MonitorDpi.Scale(100, dpi)))
                     recovered = true;
-                if (DesktopLayoutRecovery.Restore(group, groupItems, areas)) recovered = true;
+                if (DesktopLayoutRecovery.Restore(group, groupItems, areas, Settings.IconSize, Settings.LabelMode)) recovered = true;
             }
             if (recovered) LayoutWasRecovered = true;
             return recovered;
@@ -285,16 +375,72 @@ namespace DeskDecor
 
         public void AddGroup(string title)
         {
+            GroupLayout anchor = ActiveGroup;
+            Rectangle virtualScreen = SystemInformation.VirtualScreen;
+            int dpi = MonitorDpi.AtPoint(new Point(virtualScreen.Left + anchor.X + Math.Max(1, anchor.Width) / 2,
+                virtualScreen.Top + anchor.Y + MonitorDpi.Scale(17, anchor.Dpi)));
+            var size = new Size(MonitorDpi.Scale(300, dpi), MonitorDpi.Scale(180, dpi));
+            Point location = FindFreeSpot(size, new Point(anchor.X + anchor.Width + MonitorDpi.Scale(16, dpi), anchor.Y));
             var group = new GroupLayout
             {
                 Title = title,
-                X = 28 + (Settings.Groups.Count % 5) * 320,
-                Y = 28 + (Settings.Groups.Count / 5) * 240,
-                Width = 300,
-                Height = 180
+                X = location.X,
+                Y = location.Y,
+                Width = size.Width,
+                Height = size.Height,
+                Dpi = dpi
             };
             Settings.Groups.Add(group);
             SetActiveGroup(group.Id);
+        }
+
+        private void AddGroupFromDesktop()
+        {
+            // SetActiveGroup inside AddGroup raises ActiveGroupChanged, which saves.
+            AddGroup("新分组 " + (Settings.Groups.Count + 1));
+            RenameGroup();
+        }
+
+        // The free position on any monitor that is closest to the preferred point.
+        private Point FindFreeSpot(Size size, Point preferred)
+        {
+            Rectangle virtualScreen = SystemInformation.VirtualScreen;
+            int gap = Math.Max(8, size.Width / 20);
+            var occupied = new List<Rectangle>();
+            foreach (GroupLayout group in Settings.Groups)
+                using (ForGroup(group))
+                {
+                    Rectangle bounds = GroupBounds();
+                    bounds.Inflate(gap, gap);
+                    occupied.Add(bounds);
+                }
+            bool found = false;
+            Point best = preferred;
+            long bestDistance = long.MaxValue;
+            int step = Math.Max(8, size.Width / 12);
+            foreach (Screen screen in Screen.AllScreens)
+            {
+                Rectangle area = screen.WorkingArea;
+                area.Offset(-virtualScreen.Left, -virtualScreen.Top);
+                for (int y = area.Top + gap; y + size.Height <= area.Bottom - gap; y += step)
+                    for (int x = area.Left + gap; x + size.Width <= area.Right - gap; x += step)
+                    {
+                        var candidate = new Rectangle(x, y, size.Width, size.Height);
+                        bool free = true;
+                        foreach (Rectangle other in occupied)
+                            if (other.IntersectsWith(candidate)) { free = false; break; }
+                        if (!free) continue;
+                        long dx = x - preferred.X, dy = y - preferred.Y;
+                        long distance = dx * dx + dy * dy;
+                        if (distance >= bestDistance) continue;
+                        bestDistance = distance;
+                        best = candidate.Location;
+                        found = true;
+                    }
+            }
+            if (found) return best;
+            int n = Settings.Groups.Count;
+            return new Point(28 + (n % 5) * 320, 28 + (n / 5) * 240);
         }
 
         public bool RemoveActiveGroup()
@@ -309,6 +455,7 @@ namespace DeskDecor
             Settings.Group = Settings.Groups[0];
             _selectedGroupId = fallback.Id;
             Settings.ActiveGroupId = fallback.Id;
+            if (_hoverGroupId != null && IsGroup(removed, _hoverGroupId)) _hoverGroupId = null;
             LayoutItemsInGroup(fallback);
             Redraw();
             if (ItemMoved != null) ItemMoved(this, EventArgs.Empty);
@@ -316,18 +463,39 @@ namespace DeskDecor
             return true;
         }
 
-        private bool ActivateGroupAt(Point point)
+        // Topmost group first, matching the paint order.
+        private GroupLayout GroupAt(Point point)
         {
             for (int i = Settings.Groups.Count - 1; i >= 0; i--)
             {
                 GroupLayout group = Settings.Groups[i];
-                if (!new Rectangle(group.X, group.Y, group.Width,
-                    group.Collapsed ? MonitorDpi.Scale(42, group.Dpi) : group.Height).Contains(point)) continue;
-                if (string.Equals(group.Id, _selectedGroupId, StringComparison.OrdinalIgnoreCase)) return false;
-                SetActiveGroup(group.Id);
-                return true;
+                using (ForGroup(group))
+                    if (GroupBounds().Contains(point)) return group;
             }
+            return null;
+        }
+
+        // Mouse input passes through to the desktop except over groups and entries.
+        private bool HitsSurface(Point point)
+        {
+            foreach (GroupLayout group in Settings.Groups)
+                using (ForGroup(group))
+                {
+                    if (GroupBounds().Contains(point)) return true;
+                    if (group.Collapsed) continue;
+                    foreach (DesktopItem item in Settings.Items)
+                        if (string.Equals(item.GroupId, group.Id, StringComparison.OrdinalIgnoreCase) &&
+                            !IsDesktopMetadata(item.Path) && TileBounds(item).Contains(point)) return true;
+                }
             return false;
+        }
+
+        private bool ActivateGroupAt(Point point)
+        {
+            GroupLayout group = GroupAt(point);
+            if (group == null || IsGroup(group, _selectedGroupId)) return false;
+            SetActiveGroup(group.Id);
+            return true;
         }
 
         public void MoveItemToGroup(DesktopItem item, string groupId)
@@ -338,6 +506,28 @@ namespace DeskDecor
             RefreshItemsLayout();
             if (ItemMoved != null) ItemMoved(this, EventArgs.Empty);
             if (ItemsChanged != null) ItemsChanged(this, EventArgs.Empty);
+        }
+
+        public void SetLayoutLocked(bool locked)
+        {
+            if (Settings.LayoutLocked == locked) return;
+            Settings.LayoutLocked = locked;
+            RefreshOptions();
+            if (OptionsChanged != null) OptionsChanged(this, EventArgs.Empty);
+        }
+
+        public void RefreshOptions()
+        {
+            using (BatchRedraw())
+            {
+                CancelItemDrag();
+                _movingGroup = _resizingGroup = _collapsePressed = false;
+                _pressedItem = null;
+                Capture = false;
+                Cursor = Cursors.Default;
+                _resizeHovered = false;
+                Redraw();
+            }
         }
 
         public void ShowDesktopSurface()
@@ -379,7 +569,10 @@ namespace DeskDecor
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            // Changing this option releases the cached icons so they reload below.
+            _icons.HideShortcutArrows = Settings.HideShortcutArrows;
             RectangleF visible = g.VisibleClipBounds;
+            GroupLayout previous = _renderingGroup;
             try
             {
                 foreach (GroupLayout group in Settings.Groups)
@@ -389,6 +582,7 @@ namespace DeskDecor
                     DrawGroupFrame(g);
                     DrawGroupHeader(g, items.Count);
                     if (group.Collapsed) continue;
+                    if (items.Count == 0) DrawEmptyHint(g);
                     foreach (DesktopItem item in items)
                     {
                         // Include a conservative margin for the label outline,
@@ -397,8 +591,7 @@ namespace DeskDecor
                         bounds.Inflate(Scale(4), Scale(4));
                         if (visible.IntersectsWith(bounds)) DrawItem(g, item);
                     }
-                    if (_reorder.Dragging && _reorder.Source != null &&
-                        string.Equals(group.Id, _selectedGroupId, StringComparison.OrdinalIgnoreCase))
+                    if (_reorder.Dragging && _reorder.Source != null && IsGroup(group, _selectedGroupId))
                     {
                         DrawDropIndicator(g, items);
                         DesktopItem source = _reorder.Source;
@@ -408,7 +601,7 @@ namespace DeskDecor
                     }
                 }
             }
-            finally { _renderingGroup = null; }
+            finally { _renderingGroup = previous; }
         }
 
         // Mouse gestures can change hover, geometry and ordering together. Draw
@@ -435,17 +628,6 @@ namespace DeskDecor
             return DesktopEntries.IsMetadata(path);
         }
 
-        private static string ItemLabel(DesktopItem item)
-        {
-            if (!string.IsNullOrWhiteSpace(item.Label)) return item.Label;
-            string label = Path.GetFileName(item.Path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-            string extension = Path.GetExtension(label);
-            if (string.Equals(extension, ".lnk", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(extension, ".url", StringComparison.OrdinalIgnoreCase))
-                label = Path.GetFileNameWithoutExtension(label);
-            return string.IsNullOrEmpty(label) ? item.Path : label;
-        }
-
         private void DrawItem(Graphics g, DesktopItem item)
         {
             DrawItem(g, item, TileBounds(item), _reorder.Dragging && item == _reorder.Source ? 85 : 255,
@@ -454,7 +636,8 @@ namespace DeskDecor
 
         private void DrawItem(Graphics g, DesktopItem item, Rectangle tile, int opacity, bool hovered)
         {
-            int iconSize = Scale(Math.Max(16, Math.Min(32, Settings.IconSize <= 0 ? 24 : Settings.IconSize)));
+            TileMetrics metrics = Metrics;
+            int iconSize = metrics.IconPixels;
             opacity = opacity * Math.Max(25, Math.Min(100, Settings.Opacity <= 0 ? 100 : Settings.Opacity)) / 100;
             if (hovered)
             {
@@ -463,7 +646,7 @@ namespace DeskDecor
                 using (Pen line = new Pen(Color.FromArgb(40, Color.White)))
                 { g.FillPath(fill, hover); g.DrawPath(line, hover); }
             }
-            Rectangle iconRect = new Rectangle(tile.Left + (TileWidth - iconSize) / 2, tile.Top + Scale(6), iconSize, iconSize);
+            Rectangle iconRect = new Rectangle(tile.Left + (metrics.TileWidth - iconSize) / 2, tile.Top + metrics.IconTop, iconSize, iconSize);
             Bitmap icon = _icons.GetScaled(item.Path, iconSize);
             using (ImageAttributes attributes = new ImageAttributes())
             {
@@ -472,15 +655,14 @@ namespace DeskDecor
                 attributes.SetColorMatrix(matrix);
                 g.DrawImage(icon, iconRect, 0, 0, icon.Width, icon.Height, GraphicsUnit.Pixel, attributes);
             }
-
+            if (!metrics.ShowsLabel || item == _editingItem) return;
             using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center,
                 LineAlignment = StringAlignment.Near, Trimming = StringTrimming.EllipsisCharacter,
-                FormatFlags = StringFormatFlags.NoWrap })
+                FormatFlags = metrics.WrapsLabel ? StringFormatFlags.LineLimit : StringFormatFlags.NoWrap })
             {
-                int labelTop = Math.Max(Scale(37), iconSize + Scale(12));
-                RectangleF labelBounds = new RectangleF(tile.Left + Scale(1), tile.Top + labelTop, TileWidth - Scale(2), Scale(21));
-                string label = ItemLabel(item);
-                DrawOutlinedLabel(g, label, labelBounds, sf, opacity);
+                RectangleF labelBounds = new RectangleF(tile.Left + Scale(1), tile.Top + metrics.LabelTop,
+                    metrics.TileWidth - Scale(2), metrics.LabelHeight);
+                DrawOutlinedLabel(g, DesktopEntries.DisplayName(item), labelBounds, sf, opacity);
             }
         }
 
@@ -607,25 +789,33 @@ namespace DeskDecor
 
         private void DrawGroupFrame(Graphics g)
         {
+            GroupLayout group = ActiveGroup;
+            bool hovered = IsGroup(group, _hoverGroupId);
+            bool drop = IsGroup(group, _dropGroupId);
+            bool resizing = _resizingGroup && IsGroup(group, _selectedGroupId);
             Rectangle frame = GroupBounds();
             frame.Width--; frame.Height--;
-            // A nonzero alpha keeps transparent interior pixels hit-testable while remaining visually clear.
+            int backdrop = Math.Max(0, Math.Min(AppSettings.MaximumBackdropOpacity, Settings.BackdropOpacity));
+            // Without a backdrop, a nonzero alpha keeps transparent interior pixels
+            // hit-testable while remaining visually clear.
+            Color fillColor = backdrop > 0 ? Color.FromArgb(backdrop * 255 / 100, 18, 22, 28) : Color.FromArgb(1, 255, 255, 255);
             using (GraphicsPath outline = RoundedRectangle(frame, Scale(16)))
-            using (SolidBrush hitSurface = new SolidBrush(Color.FromArgb(1, 255, 255, 255)))
+            using (SolidBrush hitSurface = new SolidBrush(fillColor))
             using (LinearGradientBrush borderBrush = new LinearGradientBrush(frame,
-                Color.FromArgb(_externalDropHover ? 220 : _groupHovered ? 125 : 58, Color.White),
-                Color.FromArgb(_externalDropHover ? 160 : _groupHovered ? 65 : 25, Color.White), LinearGradientMode.Vertical))
+                Color.FromArgb(drop ? 220 : hovered ? 125 : 58, Color.White),
+                Color.FromArgb(drop ? 160 : hovered ? 65 : 25, Color.White), LinearGradientMode.Vertical))
             using (Pen border = new Pen(borderBrush, Scale(1)))
             {
                 g.FillPath(hitSurface, outline);
                 g.DrawPath(border, outline);
             }
-            if (!ActiveGroup.Collapsed && (_groupHovered || _resizingGroup))
+            if (!group.Collapsed && ((hovered && !Settings.LayoutLocked) || resizing))
             {
-                using (Pen corner = new Pen(Color.FromArgb(_resizeHovered || _resizingGroup ? 230 : 115, Color.White), 2f))
+                using (Pen corner = new Pen(Color.FromArgb((hovered && _resizeHovered) || resizing ? 230 : 115, Color.White), 2f))
                 {
                     corner.StartCap = corner.EndCap = LineCap.Round;
-                    g.DrawArc(corner, frame.Right - 20, frame.Bottom - 20, 12, 12, 0, 90);
+                    int inset = Scale(20), size = Scale(12);
+                    g.DrawArc(corner, frame.Right - inset, frame.Bottom - inset, size, size, 0, 90);
                 }
             }
         }
@@ -649,31 +839,78 @@ namespace DeskDecor
 
         public void RenameGroup()
         {
-            if (_titleEditor != null && !_titleEditor.IsDisposed)
+            GroupLayout group = ActiveGroup;
+            BeginInlineEdit(group, null, group.DisplayTitle, TitleBounds());
+        }
+
+        public void RenameItem(DesktopItem item)
+        {
+            if (item == null || !Settings.Items.Contains(item)) return;
+            GroupLayout group = FindGroup(item.GroupId);
+            if (group == null) return;
+            Rectangle bounds;
+            using (ForGroup(group)) bounds = ItemEditorBounds(item);
+            BeginInlineEdit(group, item, DesktopEntries.DisplayName(item), bounds);
+        }
+
+        private Rectangle ItemEditorBounds(DesktopItem item)
+        {
+            TileMetrics metrics = Metrics;
+            Rectangle tile = TileBounds(item);
+            int width = Math.Max(metrics.TileWidth + Scale(48), Scale(150));
+            int top = metrics.ShowsLabel ? tile.Top + metrics.LabelTop - Scale(3) : tile.Bottom + Scale(2);
+            int left = Math.Max(0, Math.Min(Math.Max(0, Width - width), tile.Left + (tile.Width - width) / 2));
+            return new Rectangle(left, top, width, Scale(26));
+        }
+
+        // Group titles and entry names are edited in a small independent window
+        // over the desktop text. Empty group titles restore the default title;
+        // an empty entry name keeps the current one.
+        private void BeginInlineEdit(GroupLayout group, DesktopItem item, string text, Rectangle bounds)
+        {
+            if (_editor != null && !_editor.IsDisposed)
             {
-                _titleEditor.Activate();
+                _editor.Activate();
                 return;
             }
             CancelItemDrag();
             _movingGroup = _resizingGroup = _collapsePressed = false;
+            _pressedItem = null;
             Capture = false;
             _tooltip.Active = false;
-            Rectangle bounds = TitleBounds();
             bounds.Location = PointToScreen(bounds.Location);
-            var editor = new InlineTitleEditor(ActiveGroup.DisplayTitle, bounds);
-            _titleEditor = editor;
+            var editor = new InlineTitleEditor(text, bounds);
+            _editor = editor;
+            _editingGroupId = group.Id;
+            _editingItem = item;
             editor.FormClosed += delegate
             {
-                _titleEditor = null;
+                _editor = null;
+                _editingGroupId = null;
+                _editingItem = null;
                 _tooltip.Active = true;
-                bool changed = editor.SaveChanges && ActiveGroup.Title != editor.Value;
-                if (changed) ActiveGroup.Title = editor.Value;
+                bool changed = false;
+                if (editor.SaveChanges)
+                {
+                    string value = editor.Value;
+                    if (item == null)
+                    {
+                        changed = group.Title != value;
+                        if (changed) group.Title = value;
+                    }
+                    else if (value.Length > 0 && value != DesktopEntries.DisplayName(item) && Settings.Items.Contains(item))
+                    {
+                        item.Label = value;
+                        changed = true;
+                    }
+                }
                 if (!IsDisposed && !Disposing)
                 {
                     EnsureDesktopAttached();
                     Redraw();
                     if (changed && ItemMoved != null) ItemMoved(this, EventArgs.Empty);
-                    if (changed && GroupTitleChanged != null) GroupTitleChanged(this, EventArgs.Empty);
+                    if (changed && item == null && GroupTitleChanged != null) GroupTitleChanged(this, EventArgs.Empty);
+                    if (changed && item != null && ItemsChanged != null) ItemsChanged(this, EventArgs.Empty);
                 }
             };
             Redraw();
@@ -685,8 +922,14 @@ namespace DeskDecor
 
         private void DrawGroupHeader(Graphics g, int itemCount)
         {
+            GroupLayout group = ActiveGroup;
+            bool hovered = IsGroup(group, _hoverGroupId);
+            bool drop = IsGroup(group, _dropGroupId);
+            bool notice = _noticeText != null && IsGroup(group, _noticeGroupId);
+            // The count and the collapse button appear only while the group is in use.
+            bool details = hovered || drop || (_collapsePressed && IsGroup(group, _selectedGroupId));
             Rectangle button = CollapseButtonBounds();
-            if (_collapseHovered)
+            if (details && hovered && _collapseHovered)
             {
                 using (GraphicsPath path = RoundedRectangle(button, Scale(8)))
                 using (SolidBrush fill = new SolidBrush(Color.FromArgb(22, Color.White)))
@@ -695,22 +938,41 @@ namespace DeskDecor
             using (StringFormat format = new StringFormat { LineAlignment = StringAlignment.Center,
                 Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
             {
-                string title = (_externalDropHover ? "松开添加" : ActiveGroup.DisplayTitle) + " · " + itemCount;
-                RectangleF label = TitleBounds();
-                if (_titleEditor == null)
-                {
-                    DrawOutlinedLabel(g, title, label, format, 255);
-                }
-                DrawOutlinedLabel(g, ActiveGroup.Collapsed ? "展开" : "收起",
-                    CollapseLabelBounds(), format, 255);
+                string title = drop ? "松开添加" : notice ? _noticeText : group.DisplayTitle;
+                if (details && !notice) title += " · " + itemCount;
+                bool editingTitle = _editor != null && _editingItem == null && IsGroup(group, _editingGroupId);
+                if (!editingTitle) DrawOutlinedLabel(g, title, TitleBounds(), format, 255);
+                if (details) DrawOutlinedLabel(g, group.Collapsed ? "展开" : "收起", CollapseLabelBounds(), format, 255);
             }
+            if (!details) return;
             using (Pen pen = new Pen(Color.FromArgb(225, Color.White), 1.4F))
             {
                 pen.StartCap = pen.EndCap = LineCap.Round;
                 int x = button.Right - Scale(14), y = button.Top + Scale(13);
-                int dy = ActiveGroup.Collapsed ? -Scale(2) : Scale(2);
+                int dy = group.Collapsed ? -Scale(2) : Scale(2);
                 g.DrawLines(pen, new[] { new Point(x - Scale(4), y + dy), new Point(x, y - dy), new Point(x + Scale(4), y + dy) });
             }
+        }
+
+        private void DrawEmptyHint(Graphics g)
+        {
+            Rectangle group = GroupBounds();
+            Rectangle body = Rectangle.FromLTRB(group.Left + Scale(8), group.Top + GroupHeaderHeight,
+                group.Right - Scale(8), group.Bottom - Scale(8));
+            if (body.Width < Scale(40) || body.Height < Scale(16)) return;
+            using (StringFormat format = new StringFormat { Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter,
+                FormatFlags = StringFormatFlags.NoWrap })
+                DrawOutlinedLabel(g, "把文件拖到这里", body, format, 150);
+        }
+
+        private void ShowNotice(GroupLayout group, string text)
+        {
+            _noticeGroupId = group.Id;
+            _noticeText = text;
+            _noticeTimer.Stop();
+            _noticeTimer.Start();
+            Redraw();
         }
 
         private void ToggleCollapsed()
@@ -743,22 +1005,21 @@ namespace DeskDecor
             if (ItemsChanged != null) ItemsChanged(this, EventArgs.Empty);
         }
 
-        private void SetExternalDropHover(bool value)
+        private void SetDropGroup(string id)
         {
-            if (_externalDropHover == value) return;
-            _externalDropHover = value;
+            if (string.Equals(_dropGroupId, id, StringComparison.OrdinalIgnoreCase)) return;
+            _dropGroupId = id;
             Redraw();
         }
 
         private void UpdateExternalDrag(DragEventArgs e)
         {
             Point p = PointToClient(new Point(e.X, e.Y));
-            ActivateGroupAt(p);
-            bool accept = e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop) && GroupBounds().Contains(p);
-            e.Effect = !accept ? DragDropEffects.None :
+            GroupLayout target = e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop) ? GroupAt(p) : null;
+            e.Effect = target == null ? DragDropEffects.None :
                 (e.AllowedEffect & DragDropEffects.Link) != 0 ? DragDropEffects.Link :
                 (e.AllowedEffect & DragDropEffects.Copy) != 0 ? DragDropEffects.Copy : DragDropEffects.None;
-            SetExternalDropHover(e.Effect != DragDropEffects.None);
+            SetDropGroup(e.Effect == DragDropEffects.None ? null : target.Id);
         }
 
         protected override void OnDragEnter(DragEventArgs e)
@@ -778,26 +1039,43 @@ namespace DeskDecor
         {
             base.OnDragLeave(e);
             _tooltip.Active = true;
-            SetExternalDropHover(false);
+            SetDropGroup(null);
         }
 
         protected override void OnDragDrop(DragEventArgs e)
         {
             base.OnDragDrop(e);
             UpdateExternalDrag(e);
+            GroupLayout target = FindGroup(_dropGroupId);
             try
             {
-                if (e.Effect == DragDropEffects.None) return;
-                string[] paths = e.Data.GetData(DataFormats.FileDrop) as string[];
-                if (DesktopEntries.AddPaths(Settings, paths, ActiveGroup.Id) == 0) return;
-                ActiveGroup.Collapsed = false;
-                NotifyItemsChanged();
+                if (e.Effect == DragDropEffects.None || target == null) return;
+                ImportInto(target, e.Data.GetData(DataFormats.FileDrop) as string[]);
             }
             finally
             {
                 _tooltip.Active = true;
-                SetExternalDropHover(false);
+                SetDropGroup(null);
             }
+        }
+
+        // Dropped paths join the group under the pointer. Entries already saved in
+        // another group move here; entries already in this group show a notice.
+        internal EntryImportResult ImportInto(GroupLayout target, string[] paths)
+        {
+            EntryImportResult result = DesktopEntries.Import(Settings, paths, target.Id);
+            if (!result.Changed)
+            {
+                ShowNotice(target, result.AlreadyInGroup > 0 ? "已在此分组中" : "无法添加这些项目");
+                return result;
+            }
+            target.Collapsed = false;
+            // Commit the selection and entries together. ItemsChanged refreshes
+            // the group selector; ItemMoved saves once and retains the pre-drop backup.
+            _selectedGroupId = target.Id;
+            Settings.ActiveGroupId = target.Id;
+            NotifyItemsChanged();
+            return result;
         }
 
         private static GraphicsPath RoundedRectangle(RectangleF r, float radius)
@@ -832,21 +1110,21 @@ namespace DeskDecor
 
         private void LayoutItemsInGroup(GroupLayout group)
         {
-            string selectedId = _selectedGroupId;
-            _selectedGroupId = group.Id;
-            int columns = ColumnCount();
-            int inset = Math.Max(GroupPadding, (ActiveGroup.Width - (columns - 1) * ColumnPitch - TileWidth) / 2);
-            int n = 0;
-            foreach (DesktopItem item in Settings.Items)
+            using (ForGroup(group))
             {
-                if (IsDesktopMetadata(item.Path) || !string.Equals(item.GroupId, group.Id, StringComparison.OrdinalIgnoreCase)) continue;
-                item.X = ActiveGroup.X + inset + (n % columns) * ColumnPitch;
-                item.Y = ActiveGroup.Y + GroupHeaderHeight + GroupPadding + (n / columns) * RowPitch;
-                n++;
+                int columns = ColumnCount();
+                int inset = Math.Max(GroupPadding, (group.Width - (columns - 1) * ColumnPitch - TileWidth) / 2);
+                int n = 0;
+                foreach (DesktopItem item in Settings.Items)
+                {
+                    if (IsDesktopMetadata(item.Path) || !string.Equals(item.GroupId, group.Id, StringComparison.OrdinalIgnoreCase)) continue;
+                    item.X = group.X + inset + (n % columns) * ColumnPitch;
+                    item.Y = group.Y + GroupHeaderHeight + GroupPadding + (n / columns) * RowPitch;
+                    n++;
+                }
+                int rows = (n + columns - 1) / columns;
+                group.Height = Math.Max(group.Height, GroupHeaderHeight + GroupPadding * 2 + Math.Max(0, rows - 1) * RowPitch + TileHeight);
             }
-            int rows = (n + columns - 1) / columns;
-            ActiveGroup.Height = Math.Max(ActiveGroup.Height, GroupHeaderHeight + GroupPadding * 2 + Math.Max(0, rows - 1) * RowPitch + TileHeight);
-            _selectedGroupId = selectedId;
         }
 
         private int ColumnCount()
@@ -854,7 +1132,7 @@ namespace DeskDecor
             return Math.Max(1, (ActiveGroup.Width - GroupPadding * 2 + ColumnPitch - TileWidth) / ColumnPitch);
         }
 
-        private System.Collections.Generic.List<DesktopItem> DisplayItems()
+        private List<DesktopItem> DisplayItems()
         {
             string groupId = ActiveGroup.Id;
             return Settings.Items.FindAll(item => string.Equals(item.GroupId, groupId, StringComparison.OrdinalIgnoreCase) &&
@@ -912,6 +1190,7 @@ namespace DeskDecor
                 return;
             }
 
+            bool locked = Settings.LayoutLocked;
             for (int i = Settings.Items.Count - 1; !ActiveGroup.Collapsed && i >= 0; i--)
             {
                 DesktopItem item = Settings.Items[i];
@@ -920,7 +1199,14 @@ namespace DeskDecor
                 if (!TileBounds(item).Contains(p)) continue;
                 if (e.Clicks >= 2)
                 {
-                    if (ItemActivated != null) ItemActivated(this, item);
+                    // In single-click mode the first release already opened the entry.
+                    if (!Settings.SingleClickOpen && ItemActivated != null) ItemActivated(this, item);
+                    return;
+                }
+                if (locked)
+                {
+                    _pressedItem = item;
+                    Capture = true;
                     return;
                 }
                 _reorder.Begin(item, p, SystemInformation.DragSize);
@@ -928,6 +1214,7 @@ namespace DeskDecor
                 Capture = true;
                 return;
             }
+            if (locked) return;
 
             Rectangle handle = ResizeHandleBounds();
             if (!ActiveGroup.Collapsed && handle.Contains(p))
@@ -957,14 +1244,13 @@ namespace DeskDecor
                     return;
                 }
                 UpdateHover(p);
-                if (_collapsePressed) return;
+                if (_collapsePressed || _pressedItem != null) return;
                 if (!_movingGroup && !_resizingGroup)
                 {
-                    bool overItem = _hoveredItem != null;
-                    Cursor = CollapseButtonBounds().Contains(p) ? Cursors.Hand
-                        : !ActiveGroup.Collapsed && ResizeHandleBounds().Contains(p) ? Cursors.SizeNWSE
-                        : overItem ? Cursors.Default : GroupBounds().Contains(p)
-                            ? Cursors.SizeAll : Cursors.Default;
+                    Cursor = _collapseHovered ? Cursors.Hand
+                        : _resizeHovered ? Cursors.SizeNWSE
+                        : _hoveredItem != null ? Cursors.Default
+                        : _hoverGroupId != null && !Settings.LayoutLocked ? Cursors.SizeAll : Cursors.Default;
                     return;
                 }
                 if (e.Button != MouseButtons.Left) return;
@@ -974,7 +1260,7 @@ namespace DeskDecor
                 {
                     ActiveGroup.X = Math.Max(0, _groupStart.X + dx);
                     ActiveGroup.Y = Math.Max(0, _groupStart.Y + dy);
-                    System.Collections.Generic.List<DesktopItem> groupItems = DisplayItems();
+                    List<DesktopItem> groupItems = DisplayItems();
                     for (int i = 0; i < groupItems.Count && i < _itemStart.Count; i++)
                     {
                         groupItems[i].X = Math.Max(0, _itemStart[i].X + dx);
@@ -1007,23 +1293,17 @@ namespace DeskDecor
                     Point screen = PointToScreen(e.Location);
                     screen.Offset(-Bounds.Left, -Bounds.Top);
                     ActivateGroupAt(screen);
-                    if (!_suppressContextMenu && TitleBounds().Contains(e.Location))
-                    {
-                        _headerMenu.Show(this, e.Location);
-                        return;
-                    }
-                    if (!_suppressContextMenu && !ActiveGroup.Collapsed)
-                    {
-                        foreach (DesktopItem item in DisplayItems())
-                        {
-                            if (!TileBounds(item).Contains(e.Location)) continue;
-                            _contextItem = item;
-                            _tooltip.Active = false;
-                            _itemMenu.Show(this, e.Location);
-                            break;
-                        }
-                    }
+                    bool suppress = _suppressContextMenu;
                     _suppressContextMenu = false;
+                    if (suppress) return;
+                    if (!ActiveGroup.Collapsed)
+                        foreach (DesktopItem item in DisplayItems())
+                            if (TileBounds(item).Contains(screen))
+                            {
+                                ShowItemMenu(item, e.Location);
+                                return;
+                            }
+                    if (GroupBounds().Contains(screen)) ShowGroupMenu(e.Location);
                     return;
                 }
                 if (e.Button != MouseButtons.Left) return;
@@ -1035,12 +1315,23 @@ namespace DeskDecor
                     if (toggle) ToggleCollapsed();
                     return;
                 }
+                if (_pressedItem != null)
+                {
+                    DesktopItem pressed = _pressedItem;
+                    _pressedItem = null;
+                    Capture = false;
+                    if (Settings.SingleClickOpen && TileBounds(pressed).Contains(e.Location) && ItemActivated != null)
+                        ItemActivated(this, pressed);
+                    return;
+                }
                 if (_reorder.Source != null)
                 {
                     Point p = e.Location;
                     // Recompute the final slot from the actual release, not a target
                     // crossed earlier while the button was held.
                     UpdateItemDrag(p);
+                    DesktopItem source = _reorder.Source;
+                    bool dragged = _reorder.Dragging;
                     bool changed = _reorder.Commit(Settings.Items, DisplayItems());
                     _dragCancelTimer.Stop();
                     _tooltip.Active = true;
@@ -1050,6 +1341,8 @@ namespace DeskDecor
                     UpdateHover(p);
                     Redraw();
                     if (changed && ItemMoved != null) ItemMoved(this, EventArgs.Empty);
+                    if (!dragged && Settings.SingleClickOpen && TileBounds(source).Contains(p) && ItemActivated != null)
+                        ItemActivated(this, source);
                     return;
                 }
                 if (!_movingGroup && !_resizingGroup) return;
@@ -1063,22 +1356,35 @@ namespace DeskDecor
 
         private void UpdateHover(Point p)
         {
-            if (!_movingGroup && !_resizingGroup && !_collapsePressed) ActivateGroupAt(p);
+            GroupLayout group;
+            if (_movingGroup || _resizingGroup || _collapsePressed || _pressedItem != null)
+            {
+                // Keep the highlight on the group being dragged or pressed.
+                group = ActiveGroup;
+                using (ForGroup(group)) if (!GroupBounds().Contains(p) && !_resizingGroup) group = null;
+            }
+            else group = GroupAt(p);
             DesktopItem hovered = null;
-            if (!ActiveGroup.Collapsed)
-                foreach (DesktopItem item in DisplayItems())
-                    if (TileBounds(item).Contains(p)) { hovered = item; break; }
-            bool group = GroupBounds().Contains(p);
-            bool resize = !ActiveGroup.Collapsed && ResizeHandleBounds().Contains(p);
-            bool collapse = CollapseButtonBounds().Contains(p);
-            bool title = TitleBounds().Contains(p);
-            if (hovered == _hoveredItem && group == _groupHovered && resize == _resizeHovered && collapse == _collapseHovered && title == _titleHovered) return;
+            bool resize = false, collapse = false, title = false;
+            if (group != null)
+                using (ForGroup(group))
+                {
+                    if (!group.Collapsed)
+                        foreach (DesktopItem item in DisplayItems())
+                            if (TileBounds(item).Contains(p)) { hovered = item; break; }
+                    resize = !group.Collapsed && !Settings.LayoutLocked && ResizeHandleBounds().Contains(p);
+                    collapse = CollapseButtonBounds().Contains(p);
+                    title = TitleBounds().Contains(p);
+                }
+            string groupId = group == null ? null : group.Id;
+            if (hovered == _hoveredItem && string.Equals(groupId, _hoverGroupId, StringComparison.OrdinalIgnoreCase) &&
+                resize == _resizeHovered && collapse == _collapseHovered && title == _titleHovered) return;
             if (hovered != _hoveredItem || collapse != _collapseHovered || title != _titleHovered)
-                _tooltip.SetToolTip(this, collapse ? (ActiveGroup.Collapsed ? "展开内容" : "收起内容") :
-                    title ? "双击修改分组名称" :
-                    hovered == null ? null : ItemLabel(hovered) + "\n" + hovered.Path);
+                _tooltip.SetToolTip(this, collapse ? (group.Collapsed ? "展开内容" : "收起内容") :
+                    title ? "双击修改分组名称，右键查看更多操作" :
+                    hovered == null ? null : DesktopEntries.DisplayName(hovered) + "\n" + hovered.Path);
             _hoveredItem = hovered;
-            _groupHovered = group;
+            _hoverGroupId = groupId;
             _resizeHovered = resize;
             _collapseHovered = collapse;
             _titleHovered = title;
@@ -1097,6 +1403,7 @@ namespace DeskDecor
             if (!Capture)
             {
                 _collapsePressed = false;
+                _pressedItem = null;
                 CancelItemDrag();
             }
         }
@@ -1106,7 +1413,7 @@ namespace DeskDecor
             base.OnVisibleChanged(e);
             if (!Visible)
             {
-                if (_titleEditor != null) _titleEditor.Finish(true);
+                if (_editor != null) _editor.Finish(true);
                 CancelItemDrag();
             }
         }
@@ -1145,10 +1452,7 @@ namespace DeskDecor
         {
             int height = GroupHeaderHeight + Scale(40);
             foreach (DesktopItem item in DisplayItems())
-            {
-                if (IsDesktopMetadata(item.Path)) continue;
                 height = Math.Max(height, item.Y - ActiveGroup.Y + TileHeight + Scale(10));
-            }
             return height;
         }
 
@@ -1173,19 +1477,7 @@ namespace DeskDecor
                 int packed = m.LParam.ToInt32();
                 Point p = new Point(unchecked((short)(packed & 0xffff)), unchecked((short)((packed >> 16) & 0xffff)));
                 p.Offset(-Bounds.Left, -Bounds.Top);
-                bool hit = false;
-                foreach (GroupLayout group in Settings.Groups)
-                {
-                    _renderingGroup = group;
-                    if (!group.Collapsed)
-                        foreach (DesktopItem item in Settings.Items)
-                            if (string.Equals(item.GroupId, group.Id, StringComparison.OrdinalIgnoreCase) &&
-                                !IsDesktopMetadata(item.Path) && TileBounds(item).Contains(p)) { hit = true; break; }
-                    if (!hit && GroupBounds().Contains(p)) hit = true;
-                    if (hit) break;
-                }
-                _renderingGroup = null;
-                m.Result = (IntPtr)(hit ? Native.HTCLIENT : Native.HTTRANSPARENT);
+                m.Result = (IntPtr)(HitsSurface(p) ? Native.HTCLIENT : Native.HTTRANSPARENT);
                 return;
             }
             base.WndProc(ref m);
@@ -1195,10 +1487,12 @@ namespace DeskDecor
         {
             if (disposing)
             {
-                if (_titleEditor != null) _titleEditor.Finish(false);
+                if (_editor != null) _editor.Finish(false);
                 _reorder.Cancel();
                 _dragCancelTimer.Stop();
                 _dragCancelTimer.Dispose();
+                _noticeTimer.Stop();
+                _noticeTimer.Dispose();
                 _itemMenu.Dispose();
                 _headerMenu.Dispose();
                 _tooltip.Dispose();

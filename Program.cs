@@ -17,6 +17,9 @@ namespace DeskDecor
             {
                 if (!created)
                 {
+                    // This launch came from the user, so it may hand foreground
+                    // rights to the running instance that shows its settings.
+                    Native.AllowSetForegroundWindow(Native.ASFW_ANY);
                     try
                     {
                         using (EventWaitHandle showSettings = EventWaitHandle.OpenExisting(
@@ -47,8 +50,8 @@ namespace DeskDecor
                         goto StartApplication;
                     }
                     catch { }
-                    Native.MessageBox(IntPtr.Zero, "桌面小组件已在运行，但无法唤醒设置窗口。请从系统托盘打开。",
-                        "桌面小组件", Native.MB_OK | Native.MB_ICONINFORMATION | Native.MB_TOPMOST | Native.MB_SETFOREGROUND);
+                    Native.MessageBox(IntPtr.Zero, "DeskDecor 已在运行，但无法打开它的窗口。请从系统托盘打开。",
+                        EntryActions.AppName, Native.MB_OK | Native.MB_ICONINFORMATION | Native.MB_TOPMOST | Native.MB_SETFOREGROUND);
                     return;
                 }
 StartApplication:
@@ -67,7 +70,7 @@ StartApplication:
                     string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "DeskDecor.startup.log");
                     try { File.WriteAllText(logPath, ex.ToString()); } catch { }
                     Native.MessageBox(IntPtr.Zero, "启动失败，详情已写入：\r\n" + logPath + "\r\n\r\n" + ex.Message,
-                        "桌面小组件", Native.MB_OK | Native.MB_ICONERROR | Native.MB_TOPMOST | Native.MB_SETFOREGROUND);
+                        EntryActions.AppName, Native.MB_OK | Native.MB_ICONERROR | Native.MB_TOPMOST | Native.MB_SETFOREGROUND);
                 }
                 GC.KeepAlive(mutex);
             }
