@@ -27,6 +27,14 @@ try {
             if ($start -lt 0 -or $end -lt $start) { throw 'Settings presentation boundary changed' }
             $text = $text.Substring(0,$start) + '            // Native settings presentation suppressed in this fixture.' + "`n" + $text.Substring($end + $endText.Length)
         }
+        if ($source.Name -eq 'OverlayForm.cs') {
+            # Failed configuration recovery must not import the real user desktop.
+            foreach ($folder in @('DesktopDirectory', 'CommonDesktopDirectory')) {
+                $needle = 'Environment.GetFolderPath(Environment.SpecialFolder.' + $folder + ')'
+                if (($text.Split([string[]]@($needle), [StringSplitOptions]::None).Count - 1) -ne 1) { throw 'Desktop import fixture boundary changed' }
+                $text = $text.Replace($needle, 'Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "empty-' + $folder + '")')
+            }
+        }
         $copy = Join-Path $testRoot $source.Name
         [IO.File]::WriteAllText($copy,$text,[Text.Encoding]::UTF8)
         $sources += $copy

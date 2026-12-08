@@ -97,6 +97,53 @@ namespace DeskDecor
             Console.WriteLine("PASS: stable desktop refresh avoids WorkerW and window-position churn");
             CachedDesktopHost();
             DesktopIconRefresh();
+            PartialTaskbarRestore();
+            DesktopIconCaptureTiming();
+        }
+
+        private static void PartialTaskbarRestore()
+        {
+            Native.Reset(false);
+            Native.SecondaryPresent = Native.FailSecondaryAccent = true;
+            var features = new DesktopFeatures();
+            features.SetTaskbarTransparent(true);
+            Expect(!features.TaskbarTransparent && Native.AccentWrites == 2,
+                "A rejected secondary taskbar must report partial failure");
+            Expect(Native.PrimaryPolicy.AccentState == Native.ACCENT_ENABLE_TRANSPARENTGRADIENT,
+                "The primary taskbar must have changed before the secondary failure");
+            features.Dispose();
+            Expect(Native.PrimaryPolicy.AccentState == 3 && Native.PrimaryPolicy.GradientColor == 123,
+                "Exit must restore a changed primary taskbar even when the overall request failed");
+            Expect(Native.AccentWrites == 4, "Exit must attempt restoration for both captured taskbars");
+            features.Dispose();
+            Expect(Native.AccentWrites == 4, "Repeated disposal must not repeat completed restoration");
+            Console.WriteLine("PASS: partial taskbar failure still restores every captured policy on exit");
+        }
+
+        private static void DesktopIconCaptureTiming()
+        {
+            foreach (bool initiallyVisible in new[] { true, false })
+            {
+                Native.Reset(false);
+                Native.IconsVisible = initiallyVisible;
+                var features = new DesktopFeatures();
+                features.SetDesktopIconsHidden(false);
+                Native.IconsVisible = !initiallyVisible; // Explorer changes while our feature is inactive.
+                features.SetDesktopIconsHidden(false);
+                Expect(Native.IconsVisible == !initiallyVisible && Native.IconVisibilityWrites == 0,
+                    "An inactive feature must not capture or overwrite Explorer visibility");
+                features.SetDesktopIconsHidden(true);
+                Expect(!Native.IconsVisible, "Enabling hiding must hide the current icon view");
+                features.SetDesktopIconsHidden(false);
+                Expect(Native.IconsVisible == !initiallyVisible,
+                    "Disabling must restore the state immediately before enabling, not the startup state");
+                Native.IconsVisible = initiallyVisible;
+                features.SetDesktopIconsHidden(true);
+                features.Dispose();
+                Expect(Native.IconsVisible == initiallyVisible,
+                    "Every hide cycle must capture a fresh state and restore it on exit");
+            }
+            Console.WriteLine("PASS: desktop icon state is captured only while enabling, including repeated hide cycles");
         }
 
         private static void MeasureRefreshWork()
@@ -196,7 +243,7 @@ namespace DeskDecor
     internal static class Native
     {
         public static readonly IntPtr Tray = new IntPtr(1), Xaml = new IntPtr(2),
-            Progman = new IntPtr(3), DefView = new IntPtr(4), Worker = new IntPtr(5), Overlay = new IntPtr(6), App = new IntPtr(7), IconView = new IntPtr(8);
+            Progman = new IntPtr(3), DefView = new IntPtr(4), Worker = new IntPtr(5), Overlay = new IntPtr(6), App = new IntPtr(7), IconView = new IntPtr(8), SecondaryTray = new IntPtr(9);
         public static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
         public const int ACCENT_DISABLED = 0, ACCENT_ENABLE_TRANSPARENTGRADIENT = 2, WCA_ACCENT_POLICY = 19;
         public const int GWL_STYLE = -16, WS_CHILD = 0x40000000, WS_POPUP = unchecked((int)0x80000000);
@@ -216,7 +263,8 @@ namespace DeskDecor
         public static IntPtr DefViewHost;
         public static bool WorkerVisible, IconsVisible;
         private static bool _xaml;
-        public static ACCENTPOLICY LastPolicy;
+        public static ACCENTPOLICY LastPolicy, PrimaryPolicy;
+        public static bool SecondaryPresent, FailSecondaryAccent;
         public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr ignored);
         [StructLayout(LayoutKind.Sequential)]
         public struct ACCENTPOLICY { public int AccentState, AccentFlags, GradientColor, AnimationId; }
@@ -231,10 +279,13 @@ namespace DeskDecor
             OverlayExtendedStyle = TopmostRemovals = 0;
             WindowEnumerations = IconVisibilityWrites = 0;
             DefViewHost = Progman; WorkerVisible = false; IconsVisible = true;
+            SecondaryPresent = FailSecondaryAccent = false;
+            PrimaryPolicy = new ACCENTPOLICY { AccentState = 3, GradientColor = 123 };
         }
         public static IntPtr FindWindow(string name, string title)
         {
-            return name == "Shell_TrayWnd" ? Tray : name == "Progman" ? Progman : IntPtr.Zero;
+            return name == "Shell_TrayWnd" ? Tray : name == "Shell_SecondaryTrayWnd" && SecondaryPresent ? SecondaryTray :
+                name == "Progman" ? Progman : IntPtr.Zero;
         }
         public static IntPtr FindWindowEx(IntPtr parent, IntPtr after, string name, string title)
         {
@@ -258,20 +309,23 @@ namespace DeskDecor
         public static bool EnumThreadWindows(uint thread, EnumWindowsProc action, IntPtr ignored) { return true; }
         public static int GetClassName(IntPtr hwnd, StringBuilder name, int capacity)
         {
-            name.Append(hwnd == Tray ? "Shell_TrayWnd" : hwnd == Xaml
+            name.Append(hwnd == Tray ? "Shell_TrayWnd" : hwnd == SecondaryTray ? "Shell_SecondaryTrayWnd" : hwnd == Xaml
                 ? "Windows.UI.Composition.DesktopWindowContentBridge" : hwnd == Progman ? "Progman" : hwnd == App ? "Chrome_WidgetWin_1" : "WorkerW");
             return name.Length;
         }
         public static bool GetWindowCompositionAttribute(IntPtr hwnd, ref WINDOWCOMPOSITIONATTRIBDATA data)
         {
-            Marshal.StructureToPtr(new ACCENTPOLICY { AccentState = 3, GradientColor = 123 }, data.Data, false);
+            Marshal.StructureToPtr(hwnd == Tray ? PrimaryPolicy :
+                new ACCENTPOLICY { AccentState = 3, GradientColor = 123 }, data.Data, false);
             return true;
         }
         public static bool SetWindowCompositionAttribute(IntPtr hwnd, ref WINDOWCOMPOSITIONATTRIBDATA data)
         {
-            if (hwnd != Tray) throw new Exception("Taskbar children must not be modified");
+            if (hwnd != Tray && hwnd != SecondaryTray) throw new Exception("Taskbar children must not be modified");
             AccentWrites++;
+            if (hwnd == SecondaryTray && FailSecondaryAccent) return false;
             LastPolicy = (ACCENTPOLICY)Marshal.PtrToStructure(data.Data, typeof(ACCENTPOLICY));
+            if (hwnd == Tray) PrimaryPolicy = LastPolicy;
             return true;
         }
         public static bool IsWindow(IntPtr hwnd) { return true; }

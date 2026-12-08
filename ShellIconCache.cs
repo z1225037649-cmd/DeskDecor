@@ -65,10 +65,11 @@ namespace DeskDecor
             // Record metadata before the first load: a replacement during
             // extraction must still be detected on the next refresh.
             IconStamp stamp = known ? entry.Stamp : ReadStamp(path);
+            Dictionary<string, IconStamp> dependencies = known ? entry.Dependencies : ReadDependencies(path);
             image = Load(path, size);
             if (!known)
             {
-                entry = new Entry(stamp);
+                entry = new Entry(stamp, dependencies);
                 _entries.Add(path, entry);
             }
             entry.Sizes.Add(size, image);
@@ -79,7 +80,20 @@ namespace DeskDecor
         {
             var changed = new List<string>();
             foreach (KeyValuePair<string, Entry> entry in _entries)
-                if (!entry.Value.Stamp.Equals(ReadStamp(entry.Key))) changed.Add(entry.Key);
+            {
+                bool stale = !entry.Value.Stamp.Equals(ReadStamp(entry.Key));
+                if (!stale && entry.Value.Dependencies == null)
+                {
+                    // A transient shortcut read failure must not freeze a fallback
+                    // forever. Retry metadata only; discard images once reading
+                    // succeeds, since they may have been loaded while locked.
+                    stale = ReadDependencies(entry.Key) != null;
+                }
+                else if (!stale)
+                    foreach (KeyValuePair<string, IconStamp> dependency in entry.Value.Dependencies)
+                        if (!dependency.Value.Equals(ReadStamp(dependency.Key))) { stale = true; break; }
+                if (stale) changed.Add(entry.Key);
+            }
             foreach (string path in changed) Remove(path);
             return changed.Count != 0;
         }
@@ -122,9 +136,11 @@ namespace DeskDecor
         private sealed class Entry
         {
             public readonly IconStamp Stamp;
+            public readonly Dictionary<string, IconStamp> Dependencies;
             public readonly Dictionary<int, Bitmap> Sizes = new Dictionary<int, Bitmap>();
 
-            public Entry(IconStamp stamp) { Stamp = stamp; }
+            public Entry(IconStamp stamp, Dictionary<string, IconStamp> dependencies)
+            { Stamp = stamp; Dependencies = dependencies; }
 
             public void Release()
             {
@@ -143,6 +159,23 @@ namespace DeskDecor
                 return Exists == other.Exists && IsDirectory == other.IsDirectory &&
                     LastWriteTicks == other.LastWriteTicks && Length == other.Length;
             }
+        }
+
+        // Resolve a shortcut's file dependencies once per readable cache entry.
+        // Null means the read failed and should retry; an empty set is a valid
+        // result. Successfully read links only check stamps on stable refreshes.
+        private static Dictionary<string, IconStamp> ReadDependencies(string path)
+        {
+            var dependencies = new Dictionary<string, IconStamp>(StringComparer.OrdinalIgnoreCase);
+            if (!path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return dependencies;
+            using (Shortcut link = Shortcut.Read(path))
+            {
+                if (link == null) return null;
+                foreach (string dependency in new[] { link.IconFile, link.TargetFile })
+                    if (!string.IsNullOrEmpty(dependency) && !string.Equals(path, dependency, StringComparison.OrdinalIgnoreCase))
+                        dependencies[dependency] = ReadStamp(dependency);
+            }
+            return dependencies;
         }
 
         private static IconStamp ReadStamp(string path)
@@ -242,6 +275,14 @@ namespace DeskDecor
                     // the target's own icon; neither carries the arrow.
                     image = link.HasIcon ? ExtractIcon(link.IconFile, link.IconIndex, size) : link.VirtualTargetImage(size);
                     source = link.HasIcon ? "shortcut icon location" : "shortcut target";
+                    if (image == null && link.HasIcon)
+                    {
+                        // The link handler can return a generic image when its
+                        // custom icon is missing or invalid. Ask the target itself
+                        // before falling back to the shortcut's cached shell image.
+                        image = link.FileTargetImage(size) ?? link.VirtualTargetImage(size);
+                        source = "shortcut target fallback";
+                    }
                 }
                 if (image == null)
                 {
@@ -495,7 +536,7 @@ namespace DeskDecor
         // Reads a .lnk without resolving or modifying it.
         private sealed class Shortcut : IDisposable
         {
-            public string IconFile;
+            public string IconFile, TargetFile;
             public int IconIndex;
             private IntPtr _target; // absolute PIDL owned by the COM allocator
 
@@ -523,6 +564,13 @@ namespace DeskDecor
                             shortcut.IconIndex = index;
                         }
                     }
+                    Marshal.WriteInt16(buffer, 0);
+                    if (shellLink.GetPath(buffer, IconPathCapacity, IntPtr.Zero, 0) >= 0)
+                    {
+                        string target = Marshal.PtrToStringUni(buffer);
+                        if (!string.IsNullOrWhiteSpace(target))
+                            shortcut.TargetFile = Environment.ExpandEnvironmentVariables(target);
+                    }
                     IntPtr pidl;
                     if (shellLink.GetIDList(out pidl) >= 0) shortcut._target = pidl;
                     return shortcut;
@@ -537,6 +585,22 @@ namespace DeskDecor
                     if (buffer != IntPtr.Zero) Marshal.FreeCoTaskMem(buffer);
                     if (link != null) Marshal.ReleaseComObject(link);
                 }
+            }
+
+            // Read the file target without going through the shortcut handler,
+            // which can keep returning a generic icon for an invalid IconLocation.
+            public Bitmap FileTargetImage(int size)
+            {
+                if (string.IsNullOrEmpty(TargetFile)) return null;
+                object item = null;
+                try
+                {
+                    if (SHCreateItemFromParsingName(TargetFile, IntPtr.Zero, ref ShellItemId, out item) < 0 || item == null)
+                        return null;
+                    return HandlerIcon(item, size) ?? ItemImage(item, size, SiigbfIconOnly);
+                }
+                catch (Exception) { return null; }
+                finally { if (item != null) Marshal.ReleaseComObject(item); }
             }
 
             // The image of a virtual target (Store app, special folder). File

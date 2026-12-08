@@ -297,11 +297,169 @@ internal static class RenderingInteractionRegression
         Console.WriteLine("PASS: locked layout, single-click opening, lock notifications and drop moves behave without visible windows");
     }
 
+    private sealed class GeometrySnapshot
+    {
+        private readonly Rectangle _group;
+        private readonly Point[] _items;
+
+        public GeometrySnapshot(AppSettings settings)
+        {
+            GroupLayout group = settings.Group;
+            _group = new Rectangle(group.X, group.Y, group.Width, group.Height);
+            _items = settings.Items.ConvertAll(item => new Point(item.X, item.Y)).ToArray();
+        }
+
+        public void ExpectMatches(AppSettings settings, string message)
+        {
+            GroupLayout group = settings.Group;
+            Expect(_group == new Rectangle(group.X, group.Y, group.Width, group.Height), message + ": group bounds");
+            Expect(_items.Length == settings.Items.Count, message + ": item count");
+            for (int i = 0; i < _items.Length; i++)
+                Expect(_items[i] == new Point(settings.Items[i].X, settings.Items[i].Y), message + ": item " + i);
+        }
+    }
+
+    private sealed class GroupGestureFixture : IDisposable
+    {
+        public readonly AppSettings Settings;
+        public readonly OverlayForm Overlay;
+        public GroupLayout Group { get { return Settings.Group; } }
+        public int Saves;
+        public GeometrySnapshot Saved;
+
+        public GroupGestureFixture()
+        {
+            Settings = new AppSettings { DesktopInitialized = true };
+            Settings.Groups.Add(Group);
+            Settings.ActiveGroupId = Group.Id;
+            for (int i = 0; i < 6; i++)
+                Settings.Items.Add(new DesktopItem(@"C:\synthetic-group-gesture-" + i + ".txt", 0, 0) { GroupId = Group.Id });
+            Overlay = new OverlayForm(Settings);
+            Group.X = 30; Group.Y = 30; Group.Width = 360; Group.Height = 260; Group.Dpi = 96;
+            Overlay.RefreshItemsLayout();
+            Overlay.ItemMoved += delegate { Saves++; Saved = new GeometrySnapshot(Settings); };
+        }
+
+        public Point Begin(bool resize)
+        {
+            Point press = resize ? new Point(Group.X + Group.Width - 2, Group.Y + Group.Height - 2)
+                : new Point(Group.X + 170, Group.Y + 15);
+            Press(Overlay, press, 1);
+            Expect(Field<bool>(Overlay, resize ? "_resizingGroup" : "_movingGroup"),
+                "A real mouse press must begin the requested group gesture");
+            return press;
+        }
+
+        public void ExpectEnded(string message)
+        {
+            Expect(!Field<bool>(Overlay, "_movingGroup") && !Field<bool>(Overlay, "_resizingGroup") && !Overlay.Capture,
+                message + ": gesture flags and capture must be cleared");
+            Expect(Field<GroupLayout>(Overlay, "_groupStart") == null &&
+                Field<System.Collections.Generic.List<Point>>(Overlay, "_itemStart").Count == 0,
+                message + ": stale geometry snapshots must be cleared");
+            Expect(Overlay.Cursor == Cursors.Default && Field<string>(Overlay, "_hoverGroupId") == null &&
+                Field<DesktopItem>(Overlay, "_hoveredItem") == null && !Field<bool>(Overlay, "_resizeHovered") &&
+                !Field<bool>(Overlay, "_collapseHovered") && !Field<bool>(Overlay, "_titleHovered"),
+                message + ": gesture cursor and highlight must be cleared");
+        }
+
+        public void Dispose()
+        {
+            Expect(!Overlay.IsHandleCreated && !Overlay.Visible, "Group gesture checks must not create a desktop window");
+            Overlay.Dispose();
+        }
+    }
+
+    private static void CheckGroupEdgeMovement()
+    {
+        foreach (Point edge in new[] { new Point(0, 60), new Point(210, 0), Point.Empty })
+            using (var f = new GroupGestureFixture())
+            {
+                Point original = new Point(f.Group.X, f.Group.Y);
+                Point[] offsets = f.Settings.Items.ConvertAll(item => new Point(item.X - original.X, item.Y - original.Y)).ToArray();
+                Point press = f.Begin(false);
+                Point[] path = { edge, new Point(edge.X - 70, edge.Y - 70), new Point(press.X + 15, press.Y + 20), edge };
+                foreach (Point pointer in path)
+                {
+                    Move(f.Overlay, pointer, MouseButtons.Left);
+                    Expect(f.Group.X == Math.Max(0, original.X + pointer.X - press.X) &&
+                        f.Group.Y == Math.Max(0, original.Y + pointer.Y - press.Y), "Group position must clamp to the desktop origin");
+                    for (int i = 0; i < offsets.Length; i++)
+                    {
+                        DesktopItem item = f.Settings.Items[i];
+                        Expect(new Point(item.X - f.Group.X, item.Y - f.Group.Y) == offsets[i],
+                            "Edge clamping and moving away from the edge must preserve every entry's relative position");
+                        Rectangle tile = (Rectangle)Call(f.Overlay, "TileBounds", item);
+                        for (int j = 0; j < i; j++)
+                            Expect(!tile.IntersectsWith((Rectangle)Call(f.Overlay, "TileBounds", f.Settings.Items[j])),
+                                "Group dragging must preserve nonoverlapping entries across rows and columns");
+                    }
+                    Expect(f.Saves == 0, "Edge movement must defer persistence until gesture completion");
+                }
+                var final = new GeometrySnapshot(f.Settings);
+                Release(f.Overlay, edge);
+                Expect(f.Saves == 1 && f.Saved != null, "Edge release must save once");
+                final.ExpectMatches(f.Settings, "Normal release must retain the clamped geometry");
+                f.Saved.ExpectMatches(f.Settings, "Saved edge geometry must match all final coordinates");
+                f.ExpectEnded("Edge release");
+            }
+        Console.WriteLine("PASS: left/top/corner drags preserve all entry offsets and spacing, resume away from edges and save final geometry once");
+    }
+
+    private static void CheckGroupGestureEndings()
+    {
+        foreach (bool resize in new[] { false, true })
+            foreach (string ending in new[] { "capture-loss", "hide", "options", "release" })
+                using (var f = new GroupGestureFixture())
+                {
+                    Point press = f.Begin(resize);
+                    // Narrowing changes the number of columns and moves entries to
+                    // different rows, so preserving only the group's size cannot pass.
+                    Point finish = resize ? new Point(press.X - 100, press.Y - 20) : new Point(press.X + 35, press.Y + 25);
+                    Move(f.Overlay, finish, MouseButtons.Left);
+                    Expect(resize ? f.Group.Width == 260 : f.Group.X == 65 && f.Group.Y == 55,
+                        "The gesture must change geometry before ending");
+                    Expect(f.Saves == 0, "Live geometry must remain unsaved until the gesture ends");
+                    var final = new GeometrySnapshot(f.Settings);
+                    if (ending == "capture-loss") Call(f.Overlay, "OnMouseCaptureChanged", EventArgs.Empty);
+                    else if (ending == "hide") Call(f.Overlay, "OnVisibleChanged", EventArgs.Empty);
+                    else if (ending == "options") f.Overlay.RefreshOptions();
+                    else Release(f.Overlay, finish);
+                    string scenario = (resize ? "resize " : "move ") + ending;
+                    Expect(f.Saves == 1 && f.Saved != null, scenario + ": completion must save once");
+                    final.ExpectMatches(f.Settings, scenario + ": completion must retain live geometry");
+                    f.Saved.ExpectMatches(f.Settings, scenario + ": persistence must see final group and entry geometry");
+                    f.ExpectEnded(scenario);
+                    // WinForms may report capture loss during or after release/hide.
+                    // Repeated notifications must not complete the same gesture twice.
+                    Call(f.Overlay, "OnMouseCaptureChanged", EventArgs.Empty);
+                    Call(f.Overlay, "OnVisibleChanged", EventArgs.Empty);
+                    Move(f.Overlay, new Point(press.X + 90, press.Y + 90), MouseButtons.Left);
+                    Release(f.Overlay, finish);
+                    final.ExpectMatches(f.Settings, scenario + ": later mouse input must not replay an old snapshot");
+                    Expect(f.Saves == 1, scenario + ": later notifications and release must not save again");
+                    Point nextPress = f.Begin(resize);
+                    Move(f.Overlay, new Point(nextPress.X + 12, nextPress.Y + 10), MouseButtons.Left);
+                    var next = new GeometrySnapshot(f.Settings);
+                    Release(f.Overlay, nextPress);
+                    Expect(f.Saves == 2, scenario + ": a fresh gesture must still complete normally");
+                    next.ExpectMatches(f.Settings, scenario + ": normal mouse-up must not roll back the new gesture");
+                    f.Saved.ExpectMatches(f.Settings, scenario + ": the next save must use fresh geometry");
+                    f.ExpectEnded(scenario + " then new release");
+                    Console.WriteLine("PASS: " + scenario + " retains geometry, clears state, saves once and permits a fresh gesture");
+                }
+    }
+
     [STAThread] private static int Main(string[] args)
     {
         Baseline = args.Length != 0 && args[0] == "baseline";
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
-        try { Run(); CheckOffscreenIcons(); if (!Baseline) CheckOptions(); return 0; }
+        try
+        {
+            Run(); CheckOffscreenIcons();
+            if (!Baseline) { CheckOptions(); CheckGroupEdgeMovement(); CheckGroupGestureEndings(); }
+            return 0;
+        }
         catch (Exception error) { Console.Error.WriteLine(error.InnerException ?? error); return 1; }
     }
 }

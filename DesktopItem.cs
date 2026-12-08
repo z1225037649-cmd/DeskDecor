@@ -213,7 +213,15 @@ namespace DeskDecor
                 if (!File.Exists(path))
                     File.Move(temp, path);
                 else
-                    File.Replace(temp, path, preserveBackup ? null : backup, true);
+                {
+                    // Never roll an unreadable primary over a recoverable backup.
+                    // Keep the original bytes separately before either damaged copy
+                    // is replaced by later edits to the fallback settings.
+                    bool primaryValid = PreserveUnreadable(path);
+                    string nextBackup = preserveBackup || !primaryValid ? null : backup;
+                    if (nextBackup != null && File.Exists(backup)) PreserveUnreadable(backup);
+                    File.Replace(temp, path, nextBackup, true);
+                }
             }
             finally
             {
@@ -231,6 +239,25 @@ namespace DeskDecor
             return settings;
         }
 
+        // Validation errors indicate damaged contents; I/O/access failures must
+        // propagate so a temporarily unreadable file is never replaced as defaults.
+        private static bool PreserveUnreadable(string path)
+        {
+            try { ReadValidated(path); return true; }
+            catch (InvalidOperationException ex)
+            {
+                // XmlSerializer can wrap a failed stream read as well as invalid XML.
+                for (Exception cause = ex.InnerException; cause != null; cause = cause.InnerException)
+                    if (cause is IOException || cause is UnauthorizedAccessException || cause is System.Security.SecurityException)
+                        throw;
+            }
+            catch (InvalidDataException) { }
+            string preserved = path + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmssfff") +
+                "-" + Guid.NewGuid().ToString("N") + ".xml";
+            File.Copy(path, preserved, false);
+            return false;
+        }
+
         private static void RestorePrimary(string path, string backup)
         {
             string temp = path + ".recover.tmp";
@@ -243,7 +270,11 @@ namespace DeskDecor
                     output.Flush(true);
                 }
                 ReadValidated(temp);
-                if (File.Exists(path)) File.Replace(temp, path, null, true);
+                if (File.Exists(path))
+                {
+                    PreserveUnreadable(path);
+                    File.Replace(temp, path, null, true);
+                }
                 else File.Move(temp, path);
             }
             finally

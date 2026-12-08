@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using DeskDecor;
 
 internal static class ShellIconCacheRegression
@@ -334,6 +336,169 @@ internal static class ShellIconCacheRegression
         ExpectDisposed(fitted, "Disposing the cache must release its fitted bitmap");
     }
 
+    private static void CreateShortcut(string path, string target, string icon)
+    {
+        object shell = null, shortcut = null;
+        try
+        {
+            shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+            shortcut = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { path });
+            shortcut.GetType().InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { target });
+            if (icon != null)
+                shortcut.GetType().InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { icon + ",0" });
+            shortcut.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, new object[0]);
+        }
+        finally
+        {
+            if (shortcut != null) Marshal.FinalReleaseComObject(shortcut);
+            if (shell != null) Marshal.FinalReleaseComObject(shell);
+        }
+    }
+
+    private static void ShortcutIconDependency()
+    {
+        string path = FixturePath("custom-icon.lnk");
+        string target = Path.Combine(Path.GetDirectoryName(path), "target.txt");
+        string icon = Path.Combine(Path.GetDirectoryName(path), "artwork.ico");
+        File.WriteAllText(target, "g");
+        File.WriteAllText(icon, "a");
+        CreateShortcut(path, target, icon);
+        DateTime linkTime = File.GetLastWriteTimeUtc(path), iconTime = File.GetLastWriteTimeUtc(icon);
+        int loads = 0;
+        using (var cache = new ShellIconCache(delegate(string ignored, int size, bool hideArrows)
+        { loads++; return Solid(FixtureColor(icon), size); }))
+        {
+            Bitmap small = cache.GetScaled(path, 4), large = cache.GetScaled(path, 8);
+            ExpectColor(small, Color.Red, "The initial custom icon must use the first resource");
+            // Polling must use the saved dependency paths even when another
+            // process prevents COM from opening the unchanged shortcut again.
+            using (FileStream lockedLink = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                for (int i = 0; i < 20; i++)
+                    Expect(!cache.RefreshChanged(), "Stable custom icons must not trigger reloads");
+                File.WriteAllText(icon, "b");
+                File.SetLastWriteTimeUtc(icon, iconTime.AddSeconds(10));
+                Expect(cache.RefreshChanged(), "Editing a referenced icon must invalidate the unchanged shortcut");
+            }
+            Expect(File.GetLastWriteTimeUtc(path) == linkTime, "The icon update must leave shortcut metadata unchanged");
+            ExpectDisposed(small, "An external icon change must release the small bitmap");
+            ExpectDisposed(large, "An external icon change must release every cached size");
+            ExpectColor(cache.GetScaled(path, 4), Color.Blue, "The next paint must load the updated external icon");
+            Expect(loads == 3 && !cache.RefreshChanged(), "Stable refreshes must not extract icons or repeat invalidations");
+        }
+    }
+
+    private static void ShortcutTargetDependency()
+    {
+        foreach (bool hideArrows in new[] { false, true })
+        foreach (bool customFallback in new[] { false, true })
+        {
+            string path = FixturePath("target-icon.lnk");
+            string target = Path.Combine(Path.GetDirectoryName(path), "target.exe");
+            string icon = customFallback ? Path.Combine(Path.GetDirectoryName(path), "missing.ico") : null;
+            File.WriteAllText(target, "a");
+            CreateShortcut(path, target, icon);
+            DateTime linkTime = File.GetLastWriteTimeUtc(path), targetTime = File.GetLastWriteTimeUtc(target);
+            using (var cache = new ShellIconCache(delegate(string ignored, int size, bool hidden)
+            { return Solid(FixtureColor(icon != null && File.Exists(icon) ? icon : target), size); }))
+            {
+                cache.HideShortcutArrows = hideArrows;
+                Bitmap original = cache.GetScaled(path, 4);
+                ExpectColor(original, Color.Red, "A shortcut without a usable custom icon must use its target");
+                File.WriteAllText(target, "gggg");
+                File.SetLastWriteTimeUtc(target, targetTime);
+                Expect(cache.RefreshChanged(), "Target replacements must refresh links with either arrow preference and custom-icon fallback");
+                Expect(File.GetLastWriteTimeUtc(path) == linkTime, "The target update must not modify the shortcut");
+                ExpectDisposed(original, "The previous target icon must be released");
+                ExpectColor(cache.GetScaled(path, 4), Color.Green, "The target replacement must supply the next bitmap");
+                if (icon != null)
+                {
+                    File.WriteAllText(icon, "b");
+                    Expect(cache.RefreshChanged(), "A missing custom icon becoming available must invalidate target fallback");
+                    ExpectColor(cache.GetScaled(path, 4), Color.Blue, "A restored custom icon must replace the target fallback");
+                    File.Delete(icon);
+                    Expect(cache.RefreshChanged(), "Removing the custom icon must invalidate its cached image");
+                    ExpectColor(cache.GetScaled(path, 4), Color.Green, "Removing a custom icon must load the target fallback again");
+                }
+                Expect(!cache.RefreshChanged(), "Each dependency transition must settle after one reload");
+            }
+        }
+    }
+
+    private static void ShortcutDependencyRetargeting()
+    {
+        string path = FixturePath("retargeted.lnk");
+        string folder = Path.GetDirectoryName(path);
+        string oldTarget = Path.Combine(folder, "old.exe"), newTarget = Path.Combine(folder, "new.exe");
+        string oldIcon = Path.Combine(folder, "old.ico"), newIcon = Path.Combine(folder, "new.ico");
+        foreach (string source in new[] { oldTarget, newTarget, oldIcon, newIcon }) File.WriteAllText(source, "a");
+        CreateShortcut(path, oldTarget, oldIcon);
+        DateTime linkTime = File.GetLastWriteTimeUtc(path);
+        string activeIcon = oldIcon;
+        using (var cache = new ShellIconCache(delegate(string ignored, int size, bool hideArrows)
+        { return Solid(FixtureColor(activeIcon), size); }))
+        {
+            cache.GetScaled(path, 4);
+            CreateShortcut(path, newTarget, newIcon);
+            File.SetLastWriteTimeUtc(path, linkTime.AddSeconds(10));
+            activeIcon = newIcon;
+            Expect(cache.RefreshChanged(), "Changing the shortcut itself must invalidate its prior dependency set");
+            cache.GetScaled(path, 4);
+            File.WriteAllText(oldTarget, "former target changed");
+            File.WriteAllText(oldIcon, "former icon changed");
+            Expect(!cache.RefreshChanged(), "Former icon and target paths must stop participating after a shortcut is retargeted");
+            File.WriteAllText(newIcon, "gggg");
+            Expect(cache.RefreshChanged(), "The new icon location must participate in refresh");
+            ExpectColor(cache.GetScaled(path, 4), Color.Green, "The new icon location must supply the next image");
+            File.WriteAllText(newTarget, "new target changed");
+            Expect(cache.RefreshChanged(), "The new target must also participate in refresh");
+        }
+    }
+
+    private static void ShortcutDependencyReadRecovery()
+    {
+        foreach (bool afterInvalidation in new[] { false, true })
+        {
+            string path = FixturePath("temporarily-locked.lnk");
+            string target = Path.Combine(Path.GetDirectoryName(path), "target.txt");
+            string icon = Path.Combine(Path.GetDirectoryName(path), "artwork.ico");
+            File.WriteAllText(target, "target");
+            File.WriteAllText(icon, "a");
+            CreateShortcut(path, target, icon);
+            DateTime linkTime = File.GetLastWriteTimeUtc(path);
+            int loads = 0;
+            using (var cache = new ShellIconCache(delegate(string ignored, int size, bool hideArrows)
+            { loads++; return Solid(FixtureColor(icon), size); }))
+            {
+                if (afterInvalidation)
+                {
+                    cache.GetScaled(path, 4);
+                    File.WriteAllText(icon, "gggg");
+                    Expect(cache.RefreshChanged(), "An external icon edit must trigger the fixture's cache rebuild");
+                }
+                Bitmap provisional;
+                using (FileStream locked = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    provisional = cache.GetScaled(path, 4);
+                    cache.GetScaled(path, 8);
+                    int loadedWhileLocked = loads;
+                    for (int i = 0; i < 5; i++)
+                        Expect(!cache.RefreshChanged(), "A continuing shortcut read failure must not repeatedly discard fallback images");
+                    Expect(loads == loadedWhileLocked, "Retrying shortcut metadata must not extract images while the link stays unreadable");
+                    File.WriteAllText(icon, "blue after the shortcut unlocks");
+                }
+                Expect(File.GetLastWriteTimeUtc(path) == linkTime, "Unlocking must not change the shortcut's stamp");
+                Expect(cache.RefreshChanged(), "A failed dependency read must retry and refresh after the shortcut becomes readable");
+                ExpectDisposed(provisional, "Successful metadata recovery must release the provisional image");
+                ExpectColor(cache.GetScaled(path, 4), Color.Blue, "Recovered dependency metadata must refresh any image loaded while locked");
+                Expect(!cache.RefreshChanged(), "A recovered shortcut must settle after one reload");
+                File.WriteAllText(icon, "gggg");
+                Expect(cache.RefreshChanged(), "Later external icon edits must still be tracked after dependency recovery");
+                ExpectColor(cache.GetScaled(path, 4), Color.Green, "The recovered cache must use subsequent external icon changes");
+            }
+        }
+    }
+
     [STAThread]
     public static int Main()
     {
@@ -352,7 +517,11 @@ internal static class ShellIconCacheRegression
             Run("removed entries release all icon sizes and stop participating in refresh", RemovedEntries);
             Run("shortcut-arrow preference changes release all cached sizes and reload lazily", ShortcutArrowPreference);
             Run("fitting size-independent sources transfers and releases bitmap ownership", ResizedSourceOwnership);
-            Console.WriteLine("RESULT: " + _passed + "/" + (_passed + _failed) + " icon-cache checks passed; fake image loader and temporary files only");
+            Run("custom shortcut icons track their external resource without re-reading stable links", ShortcutIconDependency);
+            Run("shortcut target and missing custom-icon dependencies refresh with both arrow preferences", ShortcutTargetDependency);
+            Run("retargeting a shortcut replaces its cached icon and target dependency paths", ShortcutDependencyRetargeting);
+            Run("unreadable shortcut dependencies recover after initial load and cache rebuild", ShortcutDependencyReadRecovery);
+            Console.WriteLine("RESULT: " + _passed + "/" + (_passed + _failed) + " icon-cache checks passed; fake image loader and temporary files/shortcuts only");
             return _failed == 0 ? 0 : 1;
         }
         finally

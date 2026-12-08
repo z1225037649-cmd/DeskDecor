@@ -521,7 +521,8 @@ namespace DeskDecor
             using (BatchRedraw())
             {
                 CancelItemDrag();
-                _movingGroup = _resizingGroup = _collapsePressed = false;
+                FinishGroupGesture();
+                _collapsePressed = false;
                 _pressedItem = null;
                 Capture = false;
                 Cursor = Cursors.Default;
@@ -874,7 +875,8 @@ namespace DeskDecor
                 return;
             }
             CancelItemDrag();
-            _movingGroup = _resizingGroup = _collapsePressed = false;
+            FinishGroupGesture();
+            _collapsePressed = false;
             _pressedItem = null;
             Capture = false;
             _tooltip.Active = false;
@@ -1260,11 +1262,15 @@ namespace DeskDecor
                 {
                     ActiveGroup.X = Math.Max(0, _groupStart.X + dx);
                     ActiveGroup.Y = Math.Max(0, _groupStart.Y + dy);
+                    // Every entry follows the group's actual displacement, including
+                    // at the desktop edge where the requested movement is clamped.
+                    dx = ActiveGroup.X - _groupStart.X;
+                    dy = ActiveGroup.Y - _groupStart.Y;
                     List<DesktopItem> groupItems = DisplayItems();
                     for (int i = 0; i < groupItems.Count && i < _itemStart.Count; i++)
                     {
-                        groupItems[i].X = Math.Max(0, _itemStart[i].X + dx);
-                        groupItems[i].Y = Math.Max(0, _itemStart[i].Y + dy);
+                        groupItems[i].X = _itemStart[i].X + dx;
+                        groupItems[i].Y = _itemStart[i].Y + dy;
                     }
                 }
                 else
@@ -1345,12 +1351,7 @@ namespace DeskDecor
                         ItemActivated(this, source);
                     return;
                 }
-                if (!_movingGroup && !_resizingGroup) return;
-                _movingGroup = false;
-                _resizingGroup = false;
-                Capture = false;
-                Redraw();
-                if (ItemMoved != null) ItemMoved(this, EventArgs.Empty);
+                FinishGroupGesture();
             }
         }
 
@@ -1405,6 +1406,7 @@ namespace DeskDecor
                 _collapsePressed = false;
                 _pressedItem = null;
                 CancelItemDrag();
+                FinishGroupGesture();
             }
         }
 
@@ -1413,8 +1415,34 @@ namespace DeskDecor
             base.OnVisibleChanged(e);
             if (!Visible)
             {
-                if (_editor != null) _editor.Finish(true);
-                CancelItemDrag();
+                using (BatchRedraw())
+                {
+                    if (_editor != null) _editor.Finish(true);
+                    CancelItemDrag();
+                    FinishGroupGesture();
+                    _collapsePressed = false;
+                    _pressedItem = null;
+                    Capture = false;
+                }
+            }
+        }
+
+        private void FinishGroupGesture()
+        {
+            if (!_movingGroup && !_resizingGroup) return;
+            using (BatchRedraw())
+            {
+                // Group geometry is applied live. On interruption, retain and save
+                // it just as on release. Clear state first: releasing capture can
+                // synchronously reenter OnMouseCaptureChanged.
+                _movingGroup = _resizingGroup = false;
+                _groupStart = null;
+                _itemStart.Clear();
+                Capture = false;
+                Cursor = Cursors.Default;
+                UpdateHover(new Point(int.MinValue, int.MinValue));
+                Redraw();
+                if (ItemMoved != null) ItemMoved(this, EventArgs.Empty);
             }
         }
 

@@ -127,8 +127,10 @@ namespace DeskDecor
 
         public void SetDesktopIconsHidden(bool hidden)
         {
-            bool wasHidden = DesktopIconsHidden;
             DesktopIconsHidden = hidden;
+            // An inactive feature owns no desktop state. Capture the current
+            // visibility only when we actually begin hiding the icons.
+            if (!hidden && !_iconsStateCaptured) return;
             IntPtr hwnd = FindDesktopIconWindow();
             if (hwnd == IntPtr.Zero)
             {
@@ -144,7 +146,7 @@ namespace DeskDecor
             bool visible = !hidden && _iconsOriginalVisible;
             if (Native.IsWindowVisible(hwnd) != visible)
                 Native.ShowWindow(hwnd, visible ? Native.SW_SHOW : Native.SW_HIDE);
-            if (wasHidden && !hidden) _iconsStateCaptured = false;
+            if (!hidden) _iconsStateCaptured = false;
         }
 
         public void Refresh()
@@ -394,15 +396,11 @@ namespace DeskDecor
 
         public void Dispose()
         {
-            if (TaskbarTransparent) SetTaskbarTransparent(false);
+            // A partial legacy apply can change one taskbar while reporting
+            // failure overall. Every captured policy still needs restoration.
+            if (_taskbarRequested || _taskbarOriginals.Count != 0) SetTaskbarTransparent(false);
             if (_xaml != null) _xaml.Dispose();
-            if (DesktopIconsHidden)
-            {
-                IntPtr hwnd = FindDesktopIconWindow();
-                if (hwnd != IntPtr.Zero)
-                    Native.ShowWindow(hwnd, _iconsStateCaptured && !_iconsOriginalVisible ? Native.SW_HIDE : Native.SW_SHOW);
-                DesktopIconsHidden = false;
-            }
+            SetDesktopIconsHidden(false);
         }
     }
 }

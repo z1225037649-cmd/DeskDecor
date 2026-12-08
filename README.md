@@ -15,14 +15,15 @@
 ## 功能
 
 - 透明分组框，可选深色分组底板（0–80%），在浅色壁纸上也看得清。图标大小 16–48 逻辑像素，随显示器 DPI 缩放，并按显示尺寸直接向系统读取图标。名称可显示一行、两行或隐藏，文字带细黑色轮廓及阴影。可选隐藏快捷方式箭头。
-- 整组拖动、自由缩放；拖动入口后松开鼠标才提交新顺序。可锁定分组位置，防止误拖；可选单击打开入口。
+- 快捷方式引用的图标或目标文件更新后会刷新显示；自定义图标文件丢失或损坏时尝试使用目标图标，文件暂时被占用后可自动重试。
+- 整组拖动、自由缩放；拖到屏幕左上边界时保持入口间距。分组移动或缩放中断（丢失鼠标捕获或隐藏分组）时保存当前布局并结束手势；入口排序仍在松开鼠标后提交。可锁定分组位置，防止误拖；可选单击打开入口。
 - 支持多个独立分组。鼠标悬停只高亮分组，点击分组或在管理窗口中选择才会切换当前分组。右键分组可重命名、新建、自动排列、锁定或删除分组；删除分组时入口会移到另一个分组。
 - 从资源管理器把文件、文件夹或快捷方式拖到某个分组，或拖到管理窗口的列表中即可添加；已在其他分组中的入口会移到这个分组。右键入口可打开、打开所在文件夹、原地重命名、移动到其他分组或移除入口（保留原文件）。
 - 收起和展开分组内容，双击标题原地改名。空分组会提示“把文件拖到这里”。
 - 按分组所在显示器的 DPI 缩放布局；更改缩放或断开显示器后，将分组和入口恢复到可见屏幕。
 - 管理窗口随系统缩放自动布局，支持按名称或路径搜索（可搜索全部分组）、重命名、移动和移除入口，并调整图标大小、名称显示、不透明度和分组底板。
 - 1.2.1 减少拖动、折叠和设置操作的重复绘制；屏幕外的入口进入可见区域时才加载图标，移除入口后释放图标缓存。后台复用仍有效的桌面窗口，并保留 Explorer 重启后的恢复检查。
-- 配置通过校验后的原子替换保存，保留上一份有效备份；损坏时尝试恢复，并在无法保存或恢复时提示。
+- 配置通过校验后的原子替换保存，保留上一份有效备份；损坏时尝试恢复，损坏内容被替换前另存为原文件名后附 `.corrupt-*.xml` 的副本，便于手动恢复。文件被占用等读取错误会阻止保存，并提示失败。
 - 桌面图层显示，普通应用窗口可以覆盖组件；已针对 Wallpaper Engine 的桌面布局适配。
 - 可选隐藏原生桌面图标和任务栏透明。Windows 11 XAML 任务栏使用 TranslucentTB ExplorerTAP 引擎，兼容性取决于系统及 Explorer 版本。
 - 可选当前用户开机自启动，默认关闭。检测到原程序路径失效时取消；程序关闭期间移动文件夹，需要下次手动启动时才能检测。
@@ -45,7 +46,7 @@
 
 发布下一版前提高 `AssemblyInfo.cs` 的版本号，再运行测试、构建和打包。分享包始终不包含个人配置或迁移文件。
 
-本轮实机验证覆盖单屏 125%→150%→125% 动态缩放、原始样式分组改名、分组手势、系统开关、壁纸切换及 Explorer 重启恢复。真实多屏混合 DPI 和显示器热插拔仍待硬件验证；自启动已验证注册与清理，未注销或重启 Windows。详见[测试状态](tests/verification-status-2026-11-21.md)。
+2026-12-08 全量回归、真实 Shell 图标提取、隔离桌面界面测试、独立构建与源码包重建均已通过，本轮验证报告随测试预览包单独提供。2026-11-21 的[历史实机记录](tests/verification-status-2026-11-21.md)涵盖单屏动态缩放、系统开关、壁纸切换及 Explorer 重启；本轮为保护正在运行的实例，没有重做这些系统操作。真实多屏混合 DPI、显示器热插拔及注销后自启动仍待验证。
 
 ## 构建与许可
 
@@ -79,7 +80,7 @@ Run `build.ps1` in PowerShell. The build uses the Windows .NET Framework C# comp
 - Right-click an entry to open it, open its folder (a shortcut selects its target), rename it in place, move it to another group or remove it. Right-click a group to rename it, create a group, auto-arrange it, lock positions or delete it.
 - The management window lays itself out for the current DPI. Search matches names and full paths in the current group or, with "全部分组", in every group. Files dropped on the list are added to the current group. The list has shell icons, a context menu, F2 to rename, Delete to remove and Enter to open.
 - Use the "显示桌面分组" option in the management window or tray menu to show or hide the overlay manually.
-- Layout scales to the group monitor's DPI and restores off-screen groups after a display change. Settings use verified atomic saves with recovery from the last valid backup.
+- Layout scales to the group monitor's DPI and restores off-screen groups after a display change. Settings use verified atomic saves with recovery from the last valid backup. Damaged contents are preserved with `.corrupt-*.xml` appended to the original filename before replacement; temporary access failures stop the save.
 - Click the frame's upper-right "收起" button to hide its contents, leaving a small draggable header. Click "展开" to restore the contents. Expanded size, position, order, and collapsed state are saved. The hidden area passes mouse input through to the desktop.
 - Double-click the upper-left group title, right-click the group and select "重命名分组", or use "重命名" in the management window. Edit directly over the title without a dialog; Enter or clicking elsewhere saves, and Escape cancels. An empty name restores "快捷入口". Chinese IME candidate input is respected. Choosing rename from the management window hides it and starts editing at the desktop title. Custom names are saved beside the EXE and persist when collapsed or restarted.
 - Drag one or more files, shortcuts, or folders from Explorer onto a group to add entries. The border highlights and the header says "松开添加" while a drop is accepted. Dropping on a collapsed header adds entries and expands it. An entry already saved in another group moves to the target group; one already in the target group only shows "已在此分组中". Original files are never moved or copied.

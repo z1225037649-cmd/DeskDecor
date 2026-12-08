@@ -77,6 +77,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Shell icon cache regression compilation failed' }
     & $iconsOutput
     if ($LASTEXITCODE -ne 0) { throw 'Shell icon cache regression failed' }
+    & (Join-Path $PSScriptRoot 'run-shell-icon-native.ps1')
+    if ($LASTEXITCODE -ne 0) { throw 'Native shell icon regression failed' }
     & (Join-Path $PSScriptRoot 'run-first-run-isolation.ps1')
     if ($LASTEXITCODE -ne 0) { throw 'First-run isolation regression failed' }
     & (Join-Path $PSScriptRoot 'RenderingInteraction.ps1')

@@ -94,6 +94,26 @@ internal static class AppContextPersistenceRegression
                     Convert.ToBase64String(before) == Convert.ToBase64String(File.ReadAllBytes(path + ".bak")),
                     "Moving an existing entry through a drop must preserve its pre-move assignment in the backup");
                 Console.WriteLine("PASS: cross-group imports and moves save once and preserve the exact pre-drop backup");
+
+                context.ExitThread();
+                context = null;
+                string damagedPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "damaged.settings.xml");
+                string damagedPrimary = "<AppSettings><Items>original damaged primary";
+                string damagedBackup = "<AppSettings><Groups>original damaged backup";
+                File.WriteAllText(damagedPath, damagedPrimary);
+                File.WriteAllText(damagedPath + ".bak", damagedBackup);
+                context = new DeskDecor.AppContext(damagedPath, show);
+                overlay = (OverlayForm)typeof(DeskDecor.AppContext).GetField("_overlay", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
+                overlay.SetLayoutLocked(true);
+                overlay.SetLayoutLocked(false);
+                overlay.SetLayoutLocked(true);
+                string[] preserved = Directory.GetFiles(AppDomain.CurrentDomain.BaseDirectory, "damaged.settings.xml*");
+                Expect(Array.Exists(preserved, file => File.ReadAllText(file) == damagedPrimary) &&
+                    Array.Exists(preserved, file => File.ReadAllText(file) == damagedBackup),
+                    "The actual startup and repeated preference-save chain must retain both damaged originals");
+                Expect(SettingsStore.Load(damagedPath).LayoutLocked && !overlay.Visible && !overlay.IsHandleCreated,
+                    "Preference edits after failed recovery must still persist without presenting the fixture");
+                Console.WriteLine("PASS: actual AppContext startup and repeated preference saves retain both damaged configuration originals");
             }
             catch (Exception error)
             {
